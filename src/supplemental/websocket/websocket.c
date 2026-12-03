@@ -2,6 +2,7 @@
 // Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 // Copyright 2019 Devolutions <info@devolutions.net>
+// Copyright 2026 yss25 <https://github.com/yss25>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -181,6 +182,9 @@ struct nni_ws_dialer {
 	size_t            maxframe;
 	size_t            fragsize;
 	size_t            recvmax;
+#ifdef NNG_TEST_LIB
+	nni_aio *test_stop_wait;
+#endif
 };
 
 typedef enum ws_type {
@@ -1285,6 +1289,9 @@ ws_stop(void *arg)
 			nni_mtx_lock(&d->mtx);
 			nni_list_node_remove(&ws->node);
 			ws->dialer = NULL;
+			if (nni_list_empty(&d->wspend)) {
+				nni_cv_wake(&d->cv);
+			}
 			nni_mtx_unlock(&d->mtx);
 		}
 	}
@@ -2649,10 +2656,49 @@ ws_dialer_stop(void *arg)
 	ws_dialer_close(d);
 	nni_mtx_lock(&d->mtx);
 	while (!nni_list_empty(&d->wspend)) {
+#ifdef NNG_TEST_LIB
+		if (d->test_stop_wait != NULL) {
+			nni_aio_finish(d->test_stop_wait, NNG_OK, 0);
+			d->test_stop_wait = NULL;
+		}
+#endif
 		nni_cv_wait(&d->cv);
 	}
 	nni_mtx_unlock(&d->mtx);
 }
+
+#ifdef NNG_TEST_LIB
+// Leave a canceled connection queued until the test frees it.
+nng_err
+nni_ws_test_dialer_queue(
+    nng_stream_dialer *dialer, nng_stream **stream, nni_aio *waiting)
+{
+	nni_ws_dialer *d = (void *) dialer;
+	nni_ws        *ws;
+	nng_err        rv;
+
+	if ((rv = ws_init(&ws)) != NNG_OK) {
+		return (rv);
+	}
+	ws->dialer = d;
+	nni_mtx_lock(&d->mtx);
+	d->test_stop_wait = waiting;
+	nni_list_append(&d->wspend, ws);
+	nni_mtx_unlock(&d->mtx);
+	*stream = &ws->ops;
+	return (NNG_OK);
+}
+
+// Release the waiter during cleanup if the regression fails.
+void
+nni_ws_test_dialer_wake(nng_stream_dialer *dialer)
+{
+	nni_ws_dialer *d = (void *) dialer;
+	nni_mtx_lock(&d->mtx);
+	nni_cv_wake(&d->cv);
+	nni_mtx_unlock(&d->mtx);
+}
+#endif
 
 static void
 ws_dialer_free(void *arg)

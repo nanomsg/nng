@@ -1,6 +1,7 @@
 //
 // Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
+// Copyright 2026 yss25 <https://github.com/yss25>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -924,6 +925,95 @@ test_websocket_listener_reply_success(void)
 	test_websocket_listener_reply_cleanup(NNG_OK);
 }
 
+typedef struct {
+	nng_stream_dialer *dialer;
+	nng_mtx           *mtx;
+	nng_cv            *cv;
+	bool               waiting;
+	bool               stopped;
+} test_dialer_stop;
+
+static void
+test_dialer_waiting(void *arg)
+{
+	test_dialer_stop *state = arg;
+	nng_mtx_lock(state->mtx);
+	state->waiting = true;
+	nng_cv_wake(state->cv);
+	nng_mtx_unlock(state->mtx);
+}
+
+static void
+test_dialer_stop_run(void *arg)
+{
+	test_dialer_stop *state = arg;
+	nng_stream_dialer_stop(state->dialer);
+	nng_mtx_lock(state->mtx);
+	state->stopped = true;
+	nng_cv_wake(state->cv);
+	nng_mtx_unlock(state->mtx);
+}
+
+static void
+test_websocket_dialer_cleanup(unsigned count)
+{
+	test_dialer_stop state = { 0 };
+	nng_stream      *streams[2];
+	nng_aio         *waiting;
+	nng_thread      *thread;
+	nng_time         until;
+
+	NUTS_PASS(nng_mtx_alloc(&state.mtx));
+	NUTS_PASS(nng_cv_alloc(&state.cv, state.mtx));
+	NUTS_PASS(nng_aio_alloc(&waiting, test_dialer_waiting, &state));
+	NUTS_PASS(nng_stream_dialer_alloc(&state.dialer, "ws://127.0.0.1:80"));
+	for (unsigned i = 0; i < count; i++) {
+		NUTS_PASS(nni_ws_test_dialer_queue(
+		    state.dialer, &streams[i], waiting));
+	}
+	NUTS_PASS(nng_thread_create(&thread, test_dialer_stop_run, &state));
+	nng_mtx_lock(state.mtx);
+	until = nng_clock() + 5000;
+	while (!state.waiting && nng_cv_until(state.cv, until) == NNG_OK) { }
+	NUTS_TRUE(state.waiting);
+	NUTS_TRUE(!state.stopped);
+	nng_mtx_unlock(state.mtx);
+
+	for (unsigned i = 0; i < count; i++) {
+		nng_stream_free(streams[i]);
+		nni_reap_sys_drain();
+		if (i + 1 < count) {
+			nng_mtx_lock(state.mtx);
+			NUTS_TRUE(!state.stopped);
+			nng_mtx_unlock(state.mtx);
+		}
+	}
+	nng_mtx_lock(state.mtx);
+	until = nng_clock() + 5000;
+	while (!state.stopped && nng_cv_until(state.cv, until) == NNG_OK) { }
+	NUTS_TRUE(state.stopped);
+	nng_mtx_unlock(state.mtx);
+	// A missing wake must fail the test without hanging cleanup.
+	nni_ws_test_dialer_wake(state.dialer);
+	nng_thread_destroy(thread);
+	nng_stream_dialer_free(state.dialer);
+	nng_aio_free(waiting);
+	nng_cv_free(state.cv);
+	nng_mtx_free(state.mtx);
+}
+
+static void
+test_websocket_dialer_pending_cleanup(void)
+{
+	test_websocket_dialer_cleanup(1);
+}
+
+static void
+test_websocket_dialer_multiple_pending_cleanup(void)
+{
+	test_websocket_dialer_cleanup(2);
+}
+
 static void
 test_websocket_listener_reply_error(void)
 {
@@ -1046,6 +1136,10 @@ NUTS_TESTS = {
 	    test_websocket_listener_reply_success },
 	{ "websocket listener failed reply wake",
 	    test_websocket_listener_reply_error },
+	{ "websocket dialer pending cleanup",
+	    test_websocket_dialer_pending_cleanup },
+	{ "websocket dialer multiple pending cleanup",
+	    test_websocket_dialer_multiple_pending_cleanup },
 	{ "websocket listener close accept",
 	    test_websocket_listener_close_accept },
 	{ "websocket listener unaccepted upgrade",
