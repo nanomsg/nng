@@ -1,6 +1,7 @@
 //
 // Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
+// Copyright 2026 yss25 <https://github.com/yss25>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -76,6 +77,25 @@ test_decode(void)
 }
 
 void
+test_decode_non_ascii(void)
+{
+	for (int ch = 0x80; ch <= 0xff; ch++) {
+		char    input[] = "Zm9v?Zm8=";
+		uint8_t output[16];
+		char    name[8];
+
+		(void) snprintf(name, sizeof(name), "0x%02x", ch);
+		TEST_CASE(name);
+		input[4] = (char) ch;
+		TEST_CHECK(nni_base64_decode(
+		               input + 4, 1, output, sizeof(output)) == 0);
+		TEST_CHECK(nni_base64_decode(input, strlen(input), output,
+		               sizeof(output)) == 3);
+		TEST_CHECK(memcmp(output, "foo", 3) == 0);
+	}
+}
+
+void
 test_overflow(void)
 {
 	char tmp[1024];
@@ -103,6 +123,7 @@ test_overflow(void)
 TEST_LIST = {
 	{ "encode", test_encode },
 	{ "decode", test_decode },
+	{ "decode_non_ascii", test_decode_non_ascii },
 	{ "overflow", test_overflow },
 	{ NULL, NULL },
 };
