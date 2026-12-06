@@ -637,10 +637,8 @@ udp_recv_data(udp_ep *ep, udp_sp_msg *dreq, size_t len, const nng_sockaddr *sa)
 		return;
 	}
 
+	// The peer still needs our keep-alive when data flows one way.
 	p->expire = now + UDP_PIPE_TIMEOUT(p);
-	if (p->dialer) {
-		p->next_creq = now + UDP_PIPE_REFRESH(p);
-	}
 
 	// We verified this above. By setting it here we ensure that we
 	// do not wind up copying or accessing past the header, which is

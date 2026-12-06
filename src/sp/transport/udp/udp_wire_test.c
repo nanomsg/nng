@@ -746,7 +746,41 @@ test_udp_wire_refreshed_expiry(void)
 	wire_expiry(true);
 }
 
+static void
+test_udp_keepalive_while_receiving(void)
+{
+	nng_socket     pub, sub;
+	nng_listener   listener;
+	nng_dialer     dialer;
+	const nng_url *url;
+	wire_events    events;
+
+	NUTS_PASS(nng_pub0_open(&pub));
+	NUTS_PASS(nng_sub0_open(&sub));
+	NUTS_PASS(nng_sub0_socket_subscribe(sub, "", 0));
+	wire_events_init(&events, pub);
+	NUTS_PASS(nng_listen(pub, "udp4://127.0.0.1:0", &listener, 0));
+	NUTS_PASS(nng_listener_get_url(listener, &url));
+	NUTS_PASS(nng_dialer_create_url(&dialer, sub, url));
+	NUTS_PASS(nng_dialer_set_ms(dialer, NNG_OPT_UDP_CONN_RETRY, 1000));
+	NUTS_PASS(nng_dialer_start(dialer, 0));
+	wire_wait(&events, 1, 0);
+
+	// Publish past the five-second inactivity deadline while the
+	// subscriber sends only transport keep-alives.
+	for (nng_time until = nng_clock() + 6500; nng_clock() < until;) {
+		NUTS_PASS(nng_send(pub, "data", sizeof("data"), 0));
+		nng_msleep(20);
+	}
+	wire_wait(&events, 1, 0);
+	NUTS_CLOSE(sub);
+	NUTS_CLOSE(pub);
+	wire_events_fini(&events);
+}
+
 NUTS_TESTS = {
+	{ "udp keepalive while receiving",
+	    test_udp_keepalive_while_receiving },
 	{ "udp wire bad headers", test_udp_wire_bad_headers },
 	{ "udp wire data lengths", test_udp_wire_data_lengths },
 	{ "udp wire data before receive", test_udp_wire_data_before_receive },

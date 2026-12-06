@@ -279,11 +279,11 @@ dtls_pipe_schedule(dtls_pipe *p)
 }
 
 static void
-dtls_pipe_refresh(dtls_pipe *p)
+dtls_pipe_refresh(dtls_pipe *p, bool reset_keepalive)
 {
 	nni_time now = nni_clock();
 	p->expire    = now + DTLS_PIPE_TIMEOUT(p);
-	if (p->dialer) {
+	if (p->dialer && reset_keepalive) {
 		p->next_refresh = now + DTLS_PIPE_REFRESH(p);
 	}
 	dtls_pipe_schedule(p);
@@ -783,7 +783,8 @@ dtls_pipe_recv_tls_cb(void *arg)
 			p->reason  = DISC_PROTO;
 			goto bad;
 		}
-		dtls_pipe_refresh(p);
+		// The peer still needs our keep-alive when data flows one way.
+		dtls_pipe_refresh(p, false);
 		p->recv_rdy = true;
 		dtls_pipe_recv_tls(p);
 		nni_mtx_unlock(&ep->mtx);
@@ -794,7 +795,7 @@ dtls_pipe_recv_tls_cb(void *arg)
 		goto bad;
 	}
 	// Apply the negotiated interval before replacing the initial deadline.
-	dtls_pipe_refresh(p);
+	dtls_pipe_refresh(p, true);
 	if (!p->matched) {
 		p->matched   = true;
 		p->allocated = false; // allocation reference passes to SP
