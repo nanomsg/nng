@@ -1,5 +1,6 @@
 #
 # Copyright 2025 Staysail Systems, Inc. <info@staystail.tech>
+# Copyright 2026 Ugur Celik <info@uc.surf>
 #
 # This software is supplied under the terms of the MIT License, a
 # copy of which should be located in the distribution where this
@@ -93,6 +94,7 @@ nng_test(list_test)
 nng_test(lmq_test)
 nng_test(log_test)
 nng_test(message_test)
+nng_test(msgqueue_test)
 nng_test(reconnect_test)
 nng_test(sock_test)
 nng_test(sockaddr_test)
