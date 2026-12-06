@@ -7,8 +7,9 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include "../testing/nuts.h"
 #include "msgqueue.h"
+
+#include "../testing/nuts.h"
 
 static nng_msg *
 make_msg(const char *s)
