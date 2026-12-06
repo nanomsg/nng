@@ -1,6 +1,7 @@
 //
 // Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
+// Copyright 2026 Ugur Celik <info@uc.surf>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -353,7 +354,7 @@ nni_msgq_resize(nni_msgq *mq, int cap)
 		// the case of pushback or cap == 0.
 		// we delete the oldest messages first
 		msg = mq->mq_msgs[mq->mq_get++];
-		if (mq->mq_get > mq->mq_alloc) {
+		if (mq->mq_get >= mq->mq_alloc) {
 			mq->mq_get = 0;
 		}
 		mq->mq_len--;
