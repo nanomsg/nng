@@ -283,6 +283,47 @@ dtls_deadline_wait(dtls_deadline_events *events, unsigned added,
 }
 
 static void
+test_dtls_keepalive_while_receiving(void)
+{
+	nng_socket           pub, sub;
+	nng_listener         listener;
+	nng_dialer           dialer;
+	const nng_url       *url;
+	dtls_deadline_events events;
+	nng_tls_config      *scfg = tls_server_config();
+	nng_tls_config      *ccfg = tls_client_config();
+
+	NUTS_PASS(nng_pub0_open(&pub));
+	NUTS_PASS(nng_sub0_open(&sub));
+	NUTS_PASS(nng_sub0_socket_subscribe(sub, "", 0));
+	dtls_deadline_init(&events, pub);
+	NUTS_PASS(nng_listener_create(&listener, pub, "dtls4://127.0.0.1:0"));
+	NUTS_PASS(nng_listener_set_tls(listener, scfg));
+	NUTS_PASS(nng_listener_start(listener, 0));
+	NUTS_PASS(nng_listener_get_url(listener, &url));
+	NUTS_PASS(nng_dialer_create_url(&dialer, sub, url));
+	NUTS_PASS(nng_dialer_set_tls(dialer, ccfg));
+	NUTS_PASS(nng_dialer_set_ms(dialer, NNG_OPT_UDP_CONN_RETRY, 1000));
+	NUTS_PASS(nng_dialer_start(dialer, 0));
+	if (dtls_deadline_wait(&events, 1, 0, false, DTLS_STRESS_TIMEOUT)) {
+		// Publish past the five-second inactivity deadline while the
+		// subscriber sends only transport keep-alives.
+		for (nng_time until = nng_clock() + 6500;
+		    nng_clock() < until;) {
+			NUTS_PASS(nng_send(pub, "data", sizeof("data"), 0));
+			nng_msleep(20);
+		}
+		(void) dtls_deadline_wait(&events, 1, 0, false, 0);
+	}
+
+	NUTS_CLOSE(sub);
+	NUTS_CLOSE(pub);
+	dtls_deadline_fini(&events);
+	nng_tls_config_free(ccfg);
+	nng_tls_config_free(scfg);
+}
+
+static void
 test_dtls_negotiated_expiry(void)
 {
 	dtls_proxy           proxy = { .silence = true };
@@ -2329,6 +2370,8 @@ NUTS_TESTS = {
 	{ "dtls wire loss replay", test_dtls_wire_loss_replay },
 	{ "dtls 1.3 wire loss replay", test_dtls13_wire_loss_replay },
 	{ "dtls negotiated expiry", test_dtls_negotiated_expiry },
+	{ "dtls keepalive while receiving",
+	    test_dtls_keepalive_while_receiving },
 	{ "dtls expiry before retry", test_dtls_expiry_before_retry },
 	{ "dtls manual retry", test_dtls_manual_retry },
 	{ "dtls automatic retry", test_dtls_automatic_retry },
