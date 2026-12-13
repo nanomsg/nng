@@ -393,7 +393,21 @@ test_url_bad_scheme(void)
 	NUTS_NULL(url);
 	NUTS_FAIL(nng_url_parse(&url, "http:www.google.com"), NNG_EINVAL);
 	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "://127.0.0.1:80"), NNG_EINVAL);
+	NUTS_NULL(url);
 	NUTS_FAIL(nng_url_parse(&url, "nosuch://bogus"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "tc://127.0.0.1:80"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "t://127.0.0.1:80"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "ht://example.com"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "w://example.com"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "tls://127.0.0.1:80"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "in://foo"), NNG_ENOTSUP);
 	NUTS_NULL(url);
 }
 
