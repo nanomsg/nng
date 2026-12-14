@@ -828,6 +828,25 @@ http_server_fini(nni_http_server *s)
 	NNI_FREE_STRUCT(s);
 }
 
+static uint16_t
+http_server_family(const nng_url *stream_url)
+{
+	nng_sockaddr sa;
+
+	if (strchr(stream_url->u_scheme, '4') != NULL) {
+		return (NNG_AF_INET);
+	}
+	if (strchr(stream_url->u_scheme, '6') != NULL) {
+		return (NNG_AF_INET6);
+	}
+	if ((stream_url->u_hostname != NULL) &&
+	    (stream_url->u_hostname[0] != '\0') &&
+	    (nni_parse_ip(stream_url->u_hostname, &sa) == 0)) {
+		return (sa.s_family);
+	}
+	return (NNG_AF_UNSPEC);
+}
+
 static nng_err
 http_server_init(
     nni_http_server **serverp, const nng_url *url, uint16_t family)
@@ -883,7 +902,7 @@ nni_http_server_init(nni_http_server **serverp, const nng_url *url)
 	nng_err          rv;
 	nni_http_server *s;
 	nng_url          stream_url;
-	nng_sockaddr     sa;
+	uint16_t         family;
 	char             unix_path[NNG_MAXADDRLEN];
 	bool             is_unix;
 	bool             is_tls;
@@ -894,13 +913,7 @@ nni_http_server_init(nni_http_server **serverp, const nng_url *url)
 	}
 	is_unix = (strcmp(url->u_scheme, "http+unix") == 0);
 	is_tls  = (strncmp(stream_url.u_scheme, "tls+", 4) == 0);
-	if (!is_unix) {
-		if ((rv = nni_url_to_address(&sa, &stream_url)) != NNG_OK) {
-			return (rv);
-		}
-	} else {
-		sa.s_family = NNG_AF_UNSPEC;
-	}
+	family  = is_unix ? NNG_AF_UNSPEC : http_server_family(&stream_url);
 
 	nni_mtx_lock(&http_servers_lk);
 	NNI_LIST_FOREACH (&http_servers, s) {
@@ -908,7 +921,7 @@ nni_http_server_init(nni_http_server **serverp, const nng_url *url)
 		if ((!s->closed) && (s->is_unix == is_unix) &&
 		    (s->is_tls == is_tls) &&
 		    (s->is_unix ? (strcmp(stream_url.u_path, s->path) == 0)
-		                : ((s->family == sa.s_family) &&
+		                : ((s->family == family) &&
 		                      (url->u_port == s->port) &&
 		                      (strcmp(url->u_hostname, s->hostname) ==
 		                          0)))) {
@@ -922,7 +935,7 @@ nni_http_server_init(nni_http_server **serverp, const nng_url *url)
 	}
 
 	// We didn't find a server, try to make a new one.
-	if ((rv = http_server_init(&s, url, sa.s_family)) == 0) {
+	if ((rv = http_server_init(&s, url, family)) == 0) {
 		nni_list_append(&http_servers, s);
 		*serverp = s;
 	}
