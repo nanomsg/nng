@@ -83,8 +83,10 @@ struct nng_http_server {
 	bool                 fini; // if nni_http_server_fini was called
 	nni_aio              accaio;
 	nng_stream_listener *listener;
+	uint16_t             family;
 	uint32_t             port; // native order
 	bool                 is_unix;
+	bool                 is_tls;
 	char                *hostname;
 	char                *path;
 	nni_list             errors;
@@ -827,7 +829,8 @@ http_server_fini(nni_http_server *s)
 }
 
 static nng_err
-http_server_init(nni_http_server **serverp, const nng_url *url)
+http_server_init(
+    nni_http_server **serverp, const nng_url *url, uint16_t family)
 {
 	nni_http_server *s;
 	nng_err          rv;
@@ -852,7 +855,9 @@ http_server_init(nni_http_server **serverp, const nng_url *url)
 
 	nni_aio_init(&s->accaio, http_server_acccb, s);
 
+	s->family  = family;
 	s->is_unix = (strcmp(url->u_scheme, "http+unix") == 0);
+	s->is_tls  = (strncmp(my_url.u_scheme, "tls+", 4) == 0);
 	s->port    = url->u_port;
 
 	if (s->is_unix
@@ -878,21 +883,33 @@ nni_http_server_init(nni_http_server **serverp, const nng_url *url)
 	nng_err          rv;
 	nni_http_server *s;
 	nng_url          stream_url;
+	nng_sockaddr     sa;
 	char             unix_path[NNG_MAXADDRLEN];
 	bool             is_unix;
+	bool             is_tls;
 
 	if ((rv = nni_http_stream_url(
 	         &stream_url, url, unix_path, sizeof(unix_path))) != NNG_OK) {
 		return (rv);
 	}
 	is_unix = (strcmp(url->u_scheme, "http+unix") == 0);
+	is_tls  = (strncmp(stream_url.u_scheme, "tls+", 4) == 0);
+	if (!is_unix) {
+		if ((rv = nni_url_to_address(&sa, &stream_url)) != NNG_OK) {
+			return (rv);
+		}
+	} else {
+		sa.s_family = NNG_AF_UNSPEC;
+	}
 
 	nni_mtx_lock(&http_servers_lk);
 	NNI_LIST_FOREACH (&http_servers, s) {
 		nni_mtx_lock(&s->mtx);
 		if ((!s->closed) && (s->is_unix == is_unix) &&
+		    (s->is_tls == is_tls) &&
 		    (s->is_unix ? (strcmp(stream_url.u_path, s->path) == 0)
-		                : ((url->u_port == s->port) &&
+		                : ((s->family == sa.s_family) &&
+		                      (url->u_port == s->port) &&
 		                      (strcmp(url->u_hostname, s->hostname) ==
 		                          0)))) {
 			*serverp = s;
@@ -905,7 +922,7 @@ nni_http_server_init(nni_http_server **serverp, const nng_url *url)
 	}
 
 	// We didn't find a server, try to make a new one.
-	if ((rv = http_server_init(&s, url)) == 0) {
+	if ((rv = http_server_init(&s, url, sa.s_family)) == 0) {
 		nni_list_append(&http_servers, s);
 		*serverp = s;
 	}
