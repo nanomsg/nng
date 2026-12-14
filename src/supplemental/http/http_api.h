@@ -301,8 +301,9 @@ extern const char *nni_http_handler_get_uri(nni_http_handler *);
 
 // Client stuff.
 
-extern nng_err nni_http_client_init(nni_http_client **, const nng_url *);
-extern void    nni_http_client_fini(nni_http_client *);
+extern nng_err     nni_http_client_init(nni_http_client **, const nng_url *);
+extern void        nni_http_client_fini(nni_http_client *);
+extern const char *nni_http_client_host(const nni_http_client *);
 
 // nni_http_client_set_tls sets the TLS configuration.  This wipes out
 // the entire TLS configuration on the client, so the caller must have

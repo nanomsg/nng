@@ -250,8 +250,12 @@ static struct {
 // List of schemes that we recognize.  We don't support them all.
 static const char *nni_schemes[] = {
 	"http",
+	"http4",
+	"http6",
 	"http+unix",
 	"https",
+	"https4",
+	"https6",
 	"tcp",
 	"tcp4",
 	"tcp6",
@@ -344,12 +348,13 @@ nni_url_parse_inline_inner(nng_url *url, const char *raw)
 			break;
 		}
 	}
-	if (strncmp(s + len, "://", 3) != 0) {
+	if ((len == 0) || (strncmp(s + len, "://", 3) != 0)) {
 		return (NNG_EINVAL);
 	}
 
 	for (int i = 0; nni_schemes[i] != NULL; i++) {
-		if (strncmp(s, nni_schemes[i], len) == 0) {
+		if ((strlen(nni_schemes[i]) == len) &&
+		    (strncmp(s, nni_schemes[i], len) == 0)) {
 			url->u_scheme = nni_schemes[i];
 			break;
 		}

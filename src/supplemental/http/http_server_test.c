@@ -1763,6 +1763,105 @@ test_serve_subdir_index(void)
 	clean_directory(&sd);
 }
 
+static void
+test_server_scheme_reuse(void)
+{
+	nng_url         *u_v4_any   = NULL;
+	nng_url         *u_v4_http4 = NULL;
+	nng_url         *u_v4_ws4   = NULL;
+	nng_url         *u_any      = NULL;
+	nng_url         *u_ws       = NULL;
+	nng_url         *u_http4    = NULL;
+	nng_url         *u_ws4      = NULL;
+	nng_http_server *s_v4_any   = NULL;
+	nng_http_server *s_v4_http4 = NULL;
+	nng_http_server *s_v4_ws4   = NULL;
+	nng_http_server *s_any      = NULL;
+	nng_http_server *s_ws       = NULL;
+	nng_http_server *s_http4    = NULL;
+	nng_http_server *s_ws4      = NULL;
+
+	// Equivalent IPv4 literal URLs (including unsuffixed http://127.0.0.1
+	// and http4://127.0.0.1 / ws4://127.0.0.1) reuse the same server.
+	NUTS_PASS(nng_url_parse(&u_v4_any, "http://127.0.0.1:8080"));
+	NUTS_PASS(nng_url_parse(&u_v4_http4, "http4://127.0.0.1:8080"));
+	NUTS_PASS(nng_url_parse(&u_v4_ws4, "ws4://127.0.0.1:8080"));
+
+	NUTS_PASS(nng_http_server_hold(&s_v4_any, u_v4_any));
+	NUTS_PASS(nng_http_server_hold(&s_v4_http4, u_v4_http4));
+	NUTS_PASS(nng_http_server_hold(&s_v4_ws4, u_v4_ws4));
+	NUTS_TRUE(s_v4_any == s_v4_http4);
+	NUTS_TRUE(s_v4_any == s_v4_ws4);
+
+	// Unsuffixed wildcard host reuses across http/ws, while staying
+	// distinct from family-pinned http4.
+	NUTS_PASS(nng_url_parse(&u_any, "http://:8080"));
+	NUTS_PASS(nng_url_parse(&u_ws, "ws://:8080"));
+	NUTS_PASS(nng_http_server_hold(&s_any, u_any));
+	NUTS_PASS(nng_http_server_hold(&s_ws, u_ws));
+	NUTS_TRUE(s_any == s_ws);
+
+	NUTS_PASS(nng_url_parse(&u_http4, "http4://:8080"));
+	NUTS_PASS(nng_url_parse(&u_ws4, "ws4://:8080"));
+	NUTS_PASS(nng_http_server_hold(&s_http4, u_http4));
+	NUTS_TRUE(s_http4 != s_any);
+	NUTS_PASS(nng_http_server_hold(&s_ws4, u_ws4));
+	NUTS_TRUE(s_http4 == s_ws4);
+
+#ifdef NNG_ENABLE_IPV6
+	if (nuts_has_ipv6()) {
+		nng_url         *u_http6    = NULL;
+		nng_url         *u_ws6      = NULL;
+		nng_url         *u_v6_any   = NULL;
+		nng_url         *u_v6_http6 = NULL;
+		nng_http_server *s_http6    = NULL;
+		nng_http_server *s_ws6      = NULL;
+		nng_http_server *s_v6_any   = NULL;
+		nng_http_server *s_v6_http6 = NULL;
+
+		// IPv6 and IPv4 holds for the same host/port get distinct
+		// servers, while equivalent IPv6 schemes reuse one.
+		NUTS_PASS(nng_url_parse(&u_http6, "http6://:8080"));
+		NUTS_PASS(nng_url_parse(&u_ws6, "ws6://:8080"));
+		NUTS_PASS(nng_http_server_hold(&s_http6, u_http6));
+		NUTS_TRUE(s_http6 != s_any);
+		NUTS_TRUE(s_http6 != s_http4);
+		NUTS_PASS(nng_http_server_hold(&s_ws6, u_ws6));
+		NUTS_TRUE(s_http6 == s_ws6);
+
+		NUTS_PASS(nng_url_parse(&u_v6_any, "http://[::1]:8080"));
+		NUTS_PASS(nng_url_parse(&u_v6_http6, "http6://[::1]:8080"));
+		NUTS_PASS(nng_http_server_hold(&s_v6_any, u_v6_any));
+		NUTS_PASS(nng_http_server_hold(&s_v6_http6, u_v6_http6));
+		NUTS_TRUE(s_v6_any == s_v6_http6);
+
+		nng_http_server_release(s_v6_http6);
+		nng_http_server_release(s_v6_any);
+		nng_http_server_release(s_ws6);
+		nng_http_server_release(s_http6);
+		nng_url_free(u_v6_http6);
+		nng_url_free(u_v6_any);
+		nng_url_free(u_ws6);
+		nng_url_free(u_http6);
+	}
+#endif
+
+	nng_http_server_release(s_ws4);
+	nng_http_server_release(s_http4);
+	nng_http_server_release(s_ws);
+	nng_http_server_release(s_any);
+	nng_http_server_release(s_v4_ws4);
+	nng_http_server_release(s_v4_http4);
+	nng_http_server_release(s_v4_any);
+	nng_url_free(u_ws4);
+	nng_url_free(u_http4);
+	nng_url_free(u_ws);
+	nng_url_free(u_any);
+	nng_url_free(u_v4_ws4);
+	nng_url_free(u_v4_http4);
+	nng_url_free(u_v4_any);
+}
+
 NUTS_TESTS = {
 	{ "server basic", test_server_basic },
 	{ "server empty uri query", test_server_empty_uri_query },
@@ -1805,5 +1904,6 @@ NUTS_TESTS = {
 	{ "server file parameters", test_serve_file_parameters },
 	{ "server index not post", test_serve_index_not_post },
 	{ "server subdir index", test_serve_subdir_index },
+	{ "server scheme reuse", test_server_scheme_reuse },
 	{ NULL, NULL },
 };
