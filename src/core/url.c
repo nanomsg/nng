@@ -250,8 +250,12 @@ static struct {
 // List of schemes that we recognize.  We don't support them all.
 static const char *nni_schemes[] = {
 	"http",
+	"http4",
+	"http6",
 	"http+unix",
 	"https",
+	"https4",
+	"https6",
 	"tcp",
 	"tcp4",
 	"tcp6",
