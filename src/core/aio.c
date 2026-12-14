@@ -254,6 +254,36 @@ nni_aio_set_expire(nni_aio *aio, nni_time expire)
 	aio->a_use_expire = true;
 }
 
+void
+nni_aio_limit_expire(nni_aio *aio, nni_time expire)
+{
+	if (expire == NNI_TIME_NEVER) {
+		return;
+	}
+	if (aio->a_use_expire) {
+		if (expire < aio->a_expire) {
+			aio->a_expire = expire;
+		}
+		return;
+	}
+	switch (aio->a_timeout) {
+	case NNG_DURATION_ZERO:
+		break;
+	case NNG_DURATION_INFINITE:
+	case NNG_DURATION_DEFAULT:
+		nni_aio_set_expire(aio, expire);
+		break;
+	default: {
+		nni_time now = nni_clock();
+		if ((now >= expire) ||
+		    ((nni_time) aio->a_timeout >= (expire - now))) {
+			nni_aio_set_expire(aio, expire);
+		}
+		break;
+	}
+	}
+}
+
 nng_duration
 nni_aio_get_timeout(nni_aio *aio)
 {
@@ -387,21 +417,25 @@ nni_aio_start(nni_aio *aio, nni_aio_cancel_fn cancel, void *data)
 	nni_mtx_lock(&eq->eq_mtx);
 	NNI_ASSERT(!aio->a_stopped);
 	if (aio->a_stop || eq->eq_stop) {
-		aio->a_stop      = true;
-		aio->a_sleep     = false;
-		aio->a_expire_ok = false;
-		aio->a_count     = 0;
-		aio->a_result    = NNG_ESTOPPED;
-		aio->a_stopped   = true;
+		aio->a_stop       = true;
+		aio->a_sleep      = false;
+		aio->a_expire_ok  = false;
+		aio->a_expire     = NNI_TIME_NEVER;
+		aio->a_use_expire = false;
+		aio->a_count      = 0;
+		aio->a_result     = NNG_ESTOPPED;
+		aio->a_stopped    = true;
 		nni_mtx_unlock(&eq->eq_mtx);
 		nni_task_dispatch(&aio->a_task);
 		return (false);
 	}
 	if (aio->a_abort) {
-		aio->a_sleep     = false;
-		aio->a_abort     = false;
-		aio->a_expire_ok = false;
-		aio->a_count     = 0;
+		aio->a_sleep      = false;
+		aio->a_abort      = false;
+		aio->a_expire_ok  = false;
+		aio->a_expire     = NNI_TIME_NEVER;
+		aio->a_use_expire = false;
+		aio->a_count      = 0;
 		NNI_ASSERT(aio->a_result != NNG_OK);
 		nni_mtx_unlock(&eq->eq_mtx);
 		nni_task_dispatch(&aio->a_task);
@@ -409,10 +443,12 @@ nni_aio_start(nni_aio *aio, nni_aio_cancel_fn cancel, void *data)
 	}
 	aio->a_result = NNG_OK;
 	if (timeout) {
-		aio->a_sleep     = false;
-		aio->a_result    = aio->a_expire_ok ? NNG_OK : NNG_ETIMEDOUT;
-		aio->a_expire_ok = false;
-		aio->a_count     = 0;
+		aio->a_sleep      = false;
+		aio->a_result     = aio->a_expire_ok ? NNG_OK : NNG_ETIMEDOUT;
+		aio->a_expire_ok  = false;
+		aio->a_expire     = NNI_TIME_NEVER;
+		aio->a_use_expire = false;
+		aio->a_count      = 0;
 		nni_mtx_unlock(&eq->eq_mtx);
 		nni_task_dispatch(&aio->a_task);
 		return (false);
