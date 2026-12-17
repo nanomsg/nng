@@ -11,6 +11,15 @@
 
 nng_directory(perf)
 
+# nngbench is always built.  It uses only the public API (nng_private
+# supplies just the NNG_HAVE_* protocol defines), so it can also be
+# built against other library versions to compare them.
+add_executable (nngbench nngbench.c)
+target_link_libraries (nngbench nng nng_private)
+if (WIN32)
+    target_link_libraries (nngbench ws2_32) # rawtcp baseline
+endif ()
+
 if (NNG_TESTS)
      macro (add_nng_perf NAME)
         add_executable (${NAME} perf.c)
@@ -32,4 +41,9 @@ if (NNG_TESTS)
 
     add_executable (pubdrop pubdrop.c)
     target_link_libraries(pubdrop nng nng_private)
+
+    # Short smoke run: validates delivery (no loss on lossless
+    # protocols, no reordering) rather than measuring performance.
+    add_test (NAME nng.nngbench COMMAND nngbench --duration 50 --size 64,20000 --quiet)
+    set_tests_properties (nng.nngbench PROPERTIES TIMEOUT 120)
 endif ()
