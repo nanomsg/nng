@@ -419,7 +419,38 @@ test_pair0_poll_writable(void)
 	NUTS_CLOSE(s1);
 }
 
+// With a buffering transport, a send that the transport takes at once
+// leaves the socket writable.
+static void
+test_pair0_poll_writable_tcp(void)
+{
+	int        fd;
+	nng_socket s1;
+	nng_socket s2;
+	char      *addr;
+
+	NUTS_ADDR(addr, "tcp");
+	NUTS_PASS(nng_pair0_open(&s1));
+	NUTS_PASS(nng_pair0_open(&s2));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_socket_get_int(s1, NNG_OPT_SENDFD, &fd));
+	NUTS_MARRY_EX(s1, s2, addr, NULL, NULL);
+	NUTS_TRUE(nuts_poll_fd(fd));
+	for (int i = 0; i < 3; i++) {
+		NUTS_SEND(s1, "abc");
+		NUTS_SLEEP(20);
+		NUTS_TRUE(nuts_poll_fd(fd));
+	}
+	for (int i = 0; i < 3; i++) {
+		NUTS_RECV(s2, "abc");
+	}
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s2);
+}
+
 NUTS_TESTS = {
+	{ "pair0 poll writable tcp", test_pair0_poll_writable_tcp },
 	{ "pair0 identity", test_identity },
 	{ "pair0 cooked", test_cooked },
 	{ "pair0 faithful", test_faithful },
