@@ -42,149 +42,27 @@ struct ws_listener {
 };
 
 struct ws_pipe {
-	nni_mtx     mtx;
-	bool        closed;
 	uint16_t    peer;
-	nni_aio    *user_txaio;
-	nni_aio    *user_rxaio;
-	nni_aio    *txaio;
-	nni_aio    *rxaio;
 	nng_stream *ws;
 };
 
+// The websocket stream (in message mode) does all the work.
 static void
-wstran_pipe_send_cb(void *arg)
+wstran_pipe_send(void *arg, nni_aio *aio)
 {
-	ws_pipe *p = arg;
-	nni_aio *taio;
-	nni_aio *uaio;
-
-	nni_mtx_lock(&p->mtx);
-	taio          = p->txaio;
-	uaio          = p->user_txaio;
-	p->user_txaio = NULL;
-
-	if (uaio != NULL) {
-		int rv;
-		if ((rv = nni_aio_result(taio)) != 0) {
-			nni_aio_finish_error(uaio, rv);
-		} else {
-			nni_aio_finish(uaio, 0, 0);
-		}
-	}
-	nni_mtx_unlock(&p->mtx);
-}
-
-static void
-wstran_pipe_recv_cb(void *arg)
-{
-	ws_pipe *p    = arg;
-	nni_aio *raio = p->rxaio;
-	nni_aio *uaio;
-	int      rv;
-
-	nni_mtx_lock(&p->mtx);
-	uaio          = p->user_rxaio;
-	p->user_rxaio = NULL;
-	if ((rv = nni_aio_result(raio)) != 0) {
-		if (uaio != NULL) {
-			nni_aio_finish_error(uaio, rv);
-		}
-	} else {
-		nni_msg *msg = nni_aio_get_msg(raio);
-		if (uaio != NULL) {
-			nni_aio_finish_msg(uaio, msg);
-		} else {
-			nni_msg_free(msg);
-		}
-	}
-	nni_mtx_unlock(&p->mtx);
-}
-
-static void
-wstran_pipe_recv_cancel(nni_aio *aio, void *arg, int rv)
-{
-	ws_pipe *p = arg;
-	nni_mtx_lock(&p->mtx);
-	if (p->user_rxaio != aio) {
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	p->user_rxaio = NULL;
-	nni_aio_abort(p->rxaio, rv);
-	nni_aio_finish_error(aio, rv);
-	nni_mtx_unlock(&p->mtx);
+	nng_stream_send(((ws_pipe *) arg)->ws, aio);
 }
 
 static void
 wstran_pipe_recv(void *arg, nni_aio *aio)
 {
-	ws_pipe *p = arg;
-	int      rv;
-
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
-	nni_mtx_lock(&p->mtx);
-	if ((rv = nni_aio_schedule(aio, wstran_pipe_recv_cancel, p)) != 0) {
-		nni_mtx_unlock(&p->mtx);
-		nni_aio_finish_error(aio, rv);
-		return;
-	}
-	p->user_rxaio = aio;
-	nng_stream_recv(p->ws, p->rxaio);
-	nni_mtx_unlock(&p->mtx);
-}
-
-static void
-wstran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
-{
-	ws_pipe *p = arg;
-	nni_mtx_lock(&p->mtx);
-	if (p->user_txaio != aio) {
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	p->user_txaio = NULL;
-	nni_aio_abort(p->txaio, rv);
-	nni_aio_finish_error(aio, rv);
-	nni_mtx_unlock(&p->mtx);
-}
-
-static void
-wstran_pipe_send(void *arg, nni_aio *aio)
-{
-	ws_pipe *p = arg;
-	int      rv;
-
-	if (nni_aio_begin(aio) != 0) {
-		// No way to give the message back to the protocol, so
-		// we just discard it silently to prevent it from leaking.
-		nni_msg_free(nni_aio_get_msg(aio));
-		nni_aio_set_msg(aio, NULL);
-		return;
-	}
-	nni_mtx_lock(&p->mtx);
-	if ((rv = nni_aio_schedule(aio, wstran_pipe_send_cancel, p)) != 0) {
-		nni_mtx_unlock(&p->mtx);
-		nni_aio_finish_error(aio, rv);
-		return;
-	}
-	p->user_txaio = aio;
-	nni_aio_set_msg(p->txaio, nni_aio_get_msg(aio));
-	nni_aio_set_msg(aio, NULL);
-
-	nng_stream_send(p->ws, p->txaio);
-	nni_mtx_unlock(&p->mtx);
+	nng_stream_recv(((ws_pipe *) arg)->ws, aio);
 }
 
 static void
 wstran_pipe_stop(void *arg)
 {
-	ws_pipe *p = arg;
-
-	nni_aio_stop(p->rxaio);
-	nni_aio_stop(p->txaio);
+	NNI_ARG_UNUSED(arg);
 }
 
 static int
@@ -201,10 +79,6 @@ wstran_pipe_fini(void *arg)
 	ws_pipe *p = arg;
 
 	nng_stream_free(p->ws);
-	nni_aio_free(p->rxaio);
-	nni_aio_free(p->txaio);
-
-	nni_mtx_fini(&p->mtx);
 	NNI_FREE_STRUCT(p);
 }
 
@@ -213,30 +87,16 @@ wstran_pipe_close(void *arg)
 {
 	ws_pipe *p = arg;
 
-	nni_aio_close(p->rxaio);
-	nni_aio_close(p->txaio);
-
-	nni_mtx_lock(&p->mtx);
 	nng_stream_close(p->ws);
-	nni_mtx_unlock(&p->mtx);
 }
 
 static int
 wstran_pipe_alloc(ws_pipe **pipep, void *ws)
 {
 	ws_pipe *p;
-	int      rv;
 
 	if ((p = NNI_ALLOC_STRUCT(p)) == NULL) {
 		return (NNG_ENOMEM);
-	}
-	nni_mtx_init(&p->mtx);
-
-	// Initialize AIOs.
-	if (((rv = nni_aio_alloc(&p->txaio, wstran_pipe_send_cb, p)) != 0) ||
-	    ((rv = nni_aio_alloc(&p->rxaio, wstran_pipe_recv_cb, p)) != 0)) {
-		wstran_pipe_fini(p);
-		return (rv);
 	}
 	p->ws = ws;
 
