@@ -39,9 +39,11 @@ struct inproc_pipe {
 
 // Each direction of a connection has a queue.  Like a socket buffer, it
 // holds up to INPROC_QUEUE_LEN messages, so a sender need not wait for
-// the receiver.  Messages for posted receives are delivered by a task, which
-// completes them synchronously in a loop (the protocol's callback normally
-// posts the next receive, which the loop then serves), so that a stream of
+// the receiver: protocols put messages in with p_try_send and take them
+// out with p_try_recv, without any asynchronous completion.  Messages
+// for posted receives are delivered by a task, which completes them
+// synchronously in a loop (the protocol's callback normally posts the
+// next receive, which the loop then serves), so that a stream of
 // messages costs one thread handoff per burst rather than two per
 // message.
 struct inproc_queue {
@@ -347,6 +349,24 @@ inproc_pipe_send(void *arg, nni_aio *aio)
 	nni_mtx_unlock(&queue->lock);
 }
 
+static int
+inproc_pipe_try_send(void *arg, nni_msg *msg)
+{
+	inproc_pipe  *pipe  = arg;
+	inproc_queue *queue = pipe->send_queue;
+
+	nni_mtx_lock(&queue->lock);
+	if (queue->closed || !nni_list_empty(&queue->writers) ||
+	    nni_lmq_full(&queue->mq)) {
+		nni_mtx_unlock(&queue->lock);
+		return (NNG_EAGAIN);
+	}
+	nni_lmq_put(&queue->mq, msg);
+	inproc_queue_kick(queue);
+	nni_mtx_unlock(&queue->lock);
+	return (0);
+}
+
 static void
 inproc_pipe_recv(void *arg, nni_aio *aio)
 {
@@ -367,6 +387,29 @@ inproc_pipe_recv(void *arg, nni_aio *aio)
 	nni_aio_list_append(&queue->readers, aio);
 	inproc_queue_kick(queue);
 	nni_mtx_unlock(&queue->lock);
+}
+
+static int
+inproc_pipe_try_recv(void *arg, nni_msg **msgp)
+{
+	inproc_pipe  *pipe  = arg;
+	inproc_queue *queue = pipe->recv_queue;
+	nni_msg      *msg;
+
+	nni_mtx_lock(&queue->lock);
+	if (queue->closed || !nni_list_empty(&queue->readers)) {
+		nni_mtx_unlock(&queue->lock);
+		return (NNG_EAGAIN);
+	}
+	// Writers moved into the queue are completed asynchronously, as
+	// the caller may hold locks.
+	msg = inproc_queue_get(queue, NULL);
+	nni_mtx_unlock(&queue->lock);
+	if (msg == NULL) {
+		return (NNG_EAGAIN);
+	}
+	*msgp = msg;
+	return (0);
 }
 
 static void
@@ -740,13 +783,15 @@ inproc_pipe_getopt(
 }
 
 static nni_sp_pipe_ops inproc_pipe_ops = {
-	.p_init   = inproc_pipe_init,
-	.p_fini   = inproc_pipe_fini,
-	.p_send   = inproc_pipe_send,
-	.p_recv   = inproc_pipe_recv,
-	.p_close  = inproc_pipe_close,
-	.p_peer   = inproc_pipe_peer,
-	.p_getopt = inproc_pipe_getopt,
+	.p_init     = inproc_pipe_init,
+	.p_fini     = inproc_pipe_fini,
+	.p_send     = inproc_pipe_send,
+	.p_try_send = inproc_pipe_try_send,
+	.p_recv     = inproc_pipe_recv,
+	.p_try_recv = inproc_pipe_try_recv,
+	.p_close    = inproc_pipe_close,
+	.p_peer     = inproc_pipe_peer,
+	.p_getopt   = inproc_pipe_getopt,
 };
 
 static const nni_option inproc_ep_options[] = {
