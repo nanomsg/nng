@@ -278,6 +278,78 @@ test_tcp_recv_max(void)
 	NUTS_CLOSE(s1);
 }
 
+static void
+test_tcp_rx_sizes(void)
+{
+	// Many small messages per read, sizes around the receive buffer
+	// size (16K), and messages larger than it.
+	static const size_t sizes[] = { 0, 1, 7, 8, 9, 100, 3, 200, 16375,
+		16376, 16377, 16383, 16384, 16385, 60000, 65536, 70000, 5,
+		1024 * 1024 };
+	char               *addr;
+
+	NUTS_ADDR(addr, "tcp");
+	NUTS_PASS(nuts_check_sizes(
+	    addr, sizes, sizeof(sizes) / sizeof(sizes[0]), 300));
+}
+
+// Messages split across reads arbitrarily, from a raw SP peer.
+static void
+test_tcp_rx_split(void)
+{
+	static const size_t sizes[] = { 0, 1, 5, 8, 9, 300, 0, 2, 20000, 4 };
+	uint8_t             hdr[8]  = { 0, 'S', 'P', 0, 0, 0x10, 0, 0 };
+	nng_socket          s0;
+	nng_stream_dialer  *d;
+	nng_stream         *st;
+	nng_aio            *aio;
+	char               *addr;
+	uint8_t            *buf;
+	size_t              off = 0;
+
+	NUTS_ADDR(addr, "tcp");
+	NUTS_PASS(nng_pair0_open(&s0));
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_RECVTIMEO, 5000));
+	NUTS_PASS(nng_listen(s0, addr, NULL, 0));
+	NUTS_PASS(nng_stream_dialer_alloc(&d, addr));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_stream_dialer_dial(d, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	st = nng_aio_get_output(aio, 0);
+	NUTS_PASS(nuts_stream_wait(nuts_stream_send_start(st, hdr, 8)));
+	NUTS_PASS(nuts_stream_wait(nuts_stream_recv_start(st, hdr, 8)));
+
+	buf = nng_alloc(32768);
+	for (int i = 0; i < 10; i++) {
+		for (int k = 0; k < 8; k++) {
+			buf[off++] =
+			    (uint8_t) ((uint64_t) sizes[i] >> (56 - 8 * k));
+		}
+		memset(buf + off, i, sizes[i]);
+		off += sizes[i];
+	}
+	// Byte by byte at first, then in odd sized chunks.
+	for (size_t i = 0, n = 1; i < off; i += n, n = (i < 400) ? 1 : 4099) {
+		n = (off - i < n) ? off - i : n;
+		NUTS_PASS(
+		    nuts_stream_wait(nuts_stream_send_start(st, buf + i, n)));
+	}
+	for (int i = 0; i < 10; i++) {
+		nng_msg *m;
+		NUTS_PASS(nng_recvmsg(s0, &m, 0));
+		NUTS_ASSERT(nng_msg_len(m) == sizes[i]);
+		NUTS_ASSERT((sizes[i] == 0) ||
+		    (((uint8_t *) nng_msg_body(m))[sizes[i] - 1] == i));
+		nng_msg_free(m);
+	}
+	nng_free(buf, 32768);
+	nng_aio_free(aio);
+	nng_stream_free(st);
+	nng_stream_dialer_free(d);
+	NUTS_CLOSE(s0);
+}
+
 NUTS_TESTS = {
 
 	{ "tcp wild card connect fail", test_tcp_wild_card_connect_fail },
@@ -290,5 +362,7 @@ NUTS_TESTS = {
 	{ "tcp no delay option", test_tcp_no_delay_option },
 	{ "tcp keep alive option", test_tcp_keep_alive_option },
 	{ "tcp recv max", test_tcp_recv_max },
+	{ "tcp rx sizes", test_tcp_rx_sizes },
+	{ "tcp rx split", test_tcp_rx_split },
 	{ NULL, NULL },
 };
