@@ -11,6 +11,8 @@
 
 #include <stdio.h>
 
+#include <string.h>
+
 #include "core/nng_impl.h"
 
 #include <nng/transport/ipc/ipc.h>
@@ -22,6 +24,11 @@
 
 typedef struct ipc_pipe ipc_pipe;
 typedef struct ipc_ep   ipc_ep;
+
+// See the TCP transport.
+#ifndef NNG_IPC_RXBUF_SIZE
+#define NNG_IPC_RXBUF_SIZE 16384
+#endif
 
 // ipc_pipe is one end of an IPC connection.
 struct ipc_pipe {
@@ -48,7 +55,13 @@ struct ipc_pipe {
 	nni_aio         neg_aio;
 	nni_msg        *rx_msg;
 	nni_mtx         mtx;
-	nni_msg        *txtail; // message try_send wrote only partly
+	size_t          rxgot;      // bytes of rx_msg body received
+	size_t          rxbuf_off;  // first unconsumed byte in rxbuf
+	size_t          rxbuf_len;  // end of valid data in rxbuf
+	bool            rxbusy;     // rx_aio has a read outstanding
+	bool            delivering; // synchronous delivery loop active
+	nni_msg        *txtail;     // message try_send wrote only partly
+	uint8_t         rxbuf[NNG_IPC_RXBUF_SIZE];
 };
 
 struct ipc_ep {
@@ -74,7 +87,7 @@ struct ipc_ep {
 };
 
 static void ipc_pipe_send_start(ipc_pipe *p);
-static void ipc_pipe_recv_start(ipc_pipe *p);
+static void ipc_pipe_recv_start(ipc_pipe *p, bool);
 static void ipc_pipe_send_cb(void *);
 static void ipc_pipe_recv_cb(void *);
 static void ipc_pipe_nego_cb(void *);
@@ -356,48 +369,39 @@ ipc_pipe_send_cb(void *arg)
 	nni_aio_finish_sync(aio, 0, n);
 }
 
+// Account for n bytes read by ipc_pipe_rx_read.
 static void
-ipc_pipe_recv_cb(void *arg)
+ipc_pipe_rx_got(ipc_pipe *p, size_t n)
 {
-	ipc_pipe *p = arg;
-	nni_aio  *aio;
-	int       rv;
-	size_t    n;
-	nni_msg  *msg;
-	nni_aio  *rx_aio = &p->rx_aio;
-
-	nni_mtx_lock(&p->mtx);
-
-	if ((rv = nni_aio_result(rx_aio)) != 0) {
-		// Error on receive.  This has to cause an error back
-		// to the user.  Also, if we had an allocated rx_msg, lets
-		// toss it.
-		goto error;
+	if (p->rx_msg != NULL) {
+		size_t m = nni_msg_len(p->rx_msg) - p->rxgot;
+		m        = (n < m) ? n : m;
+		p->rxgot += m;
+		n -= m;
 	}
+	p->rxbuf_len += n;
+}
 
-	n = nni_aio_count(rx_aio);
-	nni_aio_iov_advance(rx_aio, n);
-	if (nni_aio_iov_count(rx_aio) != 0) {
-		// Was this a partial read?  If so then resubmit for the rest.
-		nng_stream_recv(p->conn, rx_aio);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
+// Carve the next message out of the receive buffer, as far as it is
+// there: *msgp is set once it is complete.
+static int
+ipc_pipe_rx_parse(ipc_pipe *p, nni_msg **msgp)
+{
+	size_t avail = p->rxbuf_len - p->rxbuf_off;
+	size_t n;
+	int    rv;
 
-	// If we don't have a message yet, we were reading the message
-	// header, which is just the length.  This tells us the size of the
-	// message to allocate and how much more to expect.
+	*msgp = NULL;
 	if (p->rx_msg == NULL) {
 		uint64_t len;
-
-		// Check to make sure we got msg type 1.
-		if (p->rx_head[0] != 1) {
-			rv = NNG_EPROTO;
-			goto error;
+		if (avail < sizeof(p->rx_head)) {
+			return (0);
 		}
-
-		// We should have gotten a message header.
-		NNI_GET64(p->rx_head + 1, len);
+		// Check to make sure we got msg type 1.
+		if (p->rxbuf[p->rxbuf_off] != 1) {
+			return (NNG_EPROTO);
+		}
+		NNI_GET64(p->rxbuf + p->rxbuf_off + 1, len);
 
 		// Make sure the message payload is not too big.  If it is
 		// the caller will shut down the pipe.
@@ -415,61 +419,98 @@ ipc_pipe_recv_cb(void *arg)
 			    (unsigned long) len, (unsigned long) p->rcv_max,
 			    nni_pipe_sock_id(p->pipe), nni_pipe_id(p->pipe),
 			    peer);
-			rv = NNG_EMSGSIZE;
-			goto error;
+			return (NNG_EMSGSIZE);
 		}
 
-		// Note that all IO on this pipe is blocked behind this
-		// allocation.  We could possibly look at using a separate
-		// lock for the read side in the future, so that we allow
-		// transmits to proceed normally.  In practice this is
-		// unlikely to be much of an issue though.
 		if ((rv = nni_msg_alloc(&p->rx_msg, (size_t) len)) != 0) {
-			goto error;
+			return (rv);
 		}
-
-		if (len != 0) {
-			nni_iov iov;
-			// Submit the rest of the data for a read -- we want to
-			// read the entire message now.
-			iov.iov_buf = nni_msg_body(p->rx_msg);
-			iov.iov_len = (size_t) len;
-
-			nni_aio_set_iov(rx_aio, 1, &iov);
-			nng_stream_recv(p->conn, rx_aio);
-			nni_mtx_unlock(&p->mtx);
-			return;
-		}
+		p->rxbuf_off += sizeof(p->rx_head);
+		avail -= sizeof(p->rx_head);
+		p->rxgot = 0;
 	}
-
-	// Otherwise, we got a message read completely.  Let the user know the
-	// good news.
-
-	aio = nni_list_first(&p->recv_q);
-	nni_aio_list_remove(aio);
-	msg       = p->rx_msg;
-	p->rx_msg = NULL;
-	n         = nni_msg_len(msg);
-	nni_pipe_bump_rx(p->pipe, n);
-	ipc_pipe_recv_start(p);
-	nni_mtx_unlock(&p->mtx);
-
-	nni_aio_set_msg(aio, msg);
-	nni_aio_finish_sync(aio, 0, n);
-	return;
-
-error:
-	while ((aio = nni_list_first(&p->recv_q)) != NULL) {
-		nni_aio_list_remove(aio);
-		nni_aio_finish_error(aio, rv);
+	if ((n = nni_msg_len(p->rx_msg) - p->rxgot) > avail) {
+		n = avail;
 	}
+	memcpy((uint8_t *) nni_msg_body(p->rx_msg) + p->rxgot,
+	    p->rxbuf + p->rxbuf_off, n);
+	p->rxbuf_off += n;
+	p->rxgot += n;
+	if (p->rxgot == nni_msg_len(p->rx_msg)) {
+		*msgp     = p->rx_msg;
+		p->rx_msg = NULL;
+	}
+	return (0);
+}
+
+// Read more, after ipc_pipe_rx_parse found no complete message: the
+// rest of a partly received message goes straight into it (the excess
+// into the buffer), else data goes into the buffer.  With try, read
+// what is available now, returning true if anything was read; else
+// start an asynchronous read.
+static bool
+ipc_pipe_rx_read(ipc_pipe *p, bool try)
+{
+	nni_iov  iov[2];
+	unsigned niov = 0;
+	size_t   n;
+
+	if (p->rx_msg != NULL) {
+		p->rxbuf_off = p->rxbuf_len = 0; // all consumed
+		iov[0].iov_buf =
+		    (uint8_t *) nni_msg_body(p->rx_msg) + p->rxgot;
+		iov[0].iov_len = nni_msg_len(p->rx_msg) - p->rxgot;
+		niov++;
+	} else {
+		// At most a partial header remains; move it to the front.
+		p->rxbuf_len -= p->rxbuf_off;
+		memmove(p->rxbuf, p->rxbuf + p->rxbuf_off, p->rxbuf_len);
+		p->rxbuf_off = 0;
+	}
+	iov[niov].iov_buf = p->rxbuf + p->rxbuf_len;
+	iov[niov].iov_len = sizeof(p->rxbuf) - p->rxbuf_len;
+	niov++;
+	if (!try) {
+		p->rxbusy = true;
+		nni_aio_set_iov(&p->rx_aio, niov, iov);
+		nng_stream_recv(p->conn, &p->rx_aio);
+		return (false);
+	}
+	if ((nni_stream_try_recv(p->conn, iov, niov, &n) != 0) || (n == 0)) {
+		return (false);
+	}
+	ipc_pipe_rx_got(p, n);
+	return (true);
+}
+
+static void
+ipc_pipe_recv_cb(void *arg)
+{
+	ipc_pipe *p = arg;
+	nni_aio  *aio;
+	int       rv;
+	nni_msg  *msg;
+	nni_aio  *rxaio = &p->rx_aio;
+
+	nni_mtx_lock(&p->mtx);
+	p->rxbusy = false;
+	if ((rv = nni_aio_result(rxaio)) == 0) {
+		ipc_pipe_rx_got(p, nni_aio_count(rxaio));
+		ipc_pipe_recv_start(p, true);
+		nni_mtx_unlock(&p->mtx);
+		return;
+	}
+	aio       = nni_list_first(&p->recv_q);
 	msg       = p->rx_msg;
 	p->rx_msg = NULL;
 	nni_pipe_bump_error(p->pipe, rv);
 	// Intentionally, we do not queue up another receive.
 	// The protocol should notice this error and close the pipe.
+	if (aio != NULL) {
+		nni_aio_list_remove(aio);
+		nni_aio_finish_error(aio, rv);
+	}
 	nni_mtx_unlock(&p->mtx);
-
 	nni_msg_free(msg);
 }
 
@@ -616,7 +657,7 @@ ipc_pipe_recv_cancel(nni_aio *aio, void *arg, int rv)
 	// If receive in progress, then cancel the pending transfer.
 	// The callback on the rx_aio will cause the user aio to
 	// be canceled too.
-	if (nni_list_first(&p->recv_q) == aio) {
+	if ((nni_list_first(&p->recv_q) == aio) && p->rxbusy) {
 		nni_aio_abort(&p->rx_aio, rv);
 		nni_mtx_unlock(&p->mtx);
 		return;
@@ -626,30 +667,58 @@ ipc_pipe_recv_cancel(nni_aio *aio, void *arg, int rv)
 	nni_aio_finish_error(aio, rv);
 }
 
+// Deliver buffered messages to waiting receivers, reading more as needed.
+// From the read callback (sync), they are completed synchronously; the
+// protocol's callback normally posts the next receive, which is just
+// queued (delivering is set) and served by this loop; and data that is
+// already available is read right here.  Otherwise the caller may hold
+// its own locks, so completions are asynchronous.  Called with the lock
+// held, and not while a read is outstanding or the loop runs.
 static void
-ipc_pipe_recv_start(ipc_pipe *p)
+ipc_pipe_recv_start(ipc_pipe *p, bool sync)
 {
-	nni_iov iov;
-	NNI_ASSERT(p->rx_msg == NULL);
+	nni_aio *aio;
+	nni_msg *msg;
+	size_t   n;
+	int      rv;
+	int      reads = 0;
 
-	if (p->closed) {
-		nni_aio *aio;
-		while ((aio = nni_list_first(&p->recv_q)) != NULL) {
-			nni_list_remove(&p->recv_q, aio);
+	while ((aio = nni_list_first(&p->recv_q)) != NULL) {
+		if (p->closed) {
+			nni_aio_list_remove(aio);
 			nni_aio_finish_error(aio, NNG_ECLOSED);
+			continue;
 		}
-		return;
+		if ((rv = ipc_pipe_rx_parse(p, &msg)) != 0) {
+			// The protocol should close the pipe.
+			nni_aio_list_remove(aio);
+			nni_pipe_bump_error(p->pipe, rv);
+			nni_aio_finish_error(aio, rv);
+			return;
+		}
+		if (msg == NULL) {
+			// Read what is available here, but not forever.
+			if (sync && (reads++ < 64) &&
+			    ipc_pipe_rx_read(p, true)) {
+				continue;
+			}
+			ipc_pipe_rx_read(p, false);
+			return;
+		}
+		nni_aio_list_remove(aio);
+		n = nni_msg_len(msg);
+		nni_pipe_bump_rx(p->pipe, n);
+		nni_aio_set_msg(aio, msg);
+		if (!sync) {
+			nni_aio_finish(aio, 0, n);
+			continue;
+		}
+		p->delivering = true;
+		nni_mtx_unlock(&p->mtx);
+		nni_aio_finish_sync(aio, 0, n);
+		nni_mtx_lock(&p->mtx);
+		p->delivering = false;
 	}
-	if (nni_list_empty(&p->recv_q)) {
-		return;
-	}
-
-	// Schedule a read of the IPC header.
-	iov.iov_buf = p->rx_head;
-	iov.iov_len = sizeof(p->rx_head);
-	nni_aio_set_iov(&p->rx_aio, 1, &iov);
-
-	nng_stream_recv(p->conn, &p->rx_aio);
 }
 
 static void
@@ -674,8 +743,8 @@ ipc_pipe_recv(void *arg, nni_aio *aio)
 	}
 
 	nni_list_append(&p->recv_q, aio);
-	if (nni_list_first(&p->recv_q) == aio) {
-		ipc_pipe_recv_start(p);
+	if (!p->rxbusy && !p->delivering) {
+		ipc_pipe_recv_start(p, false);
 	}
 	nni_mtx_unlock(&p->mtx);
 }
