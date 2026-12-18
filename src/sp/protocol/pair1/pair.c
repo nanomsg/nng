@@ -375,11 +375,12 @@ pair1_pipe_recv_cb(void *arg)
 static void
 pair1_send_sched(pair1_sock *s)
 {
-	pair1_pipe *p;
-	nni_msg    *m;
-	nni_aio    *a = NULL;
-	size_t      l = 0;
+	pair1_pipe         *p;
+	nni_msg            *m;
+	nni_aio            *a;
+	nni_aio_completions done;
 
+	nni_aio_completions_init(&done);
 	nni_mtx_lock(&s->mtx);
 
 	if ((p = s->p) == NULL) {
@@ -389,25 +390,31 @@ pair1_send_sched(pair1_sock *s)
 
 	s->wr_ready = true;
 
-	// if message waiting in buffered queue, then we prefer that.
-	if (nni_lmq_get(&s->wmq, &m) == 0) {
-		pair1_pipe_send(p, m);
-
-		if ((a = nni_list_first(&s->waq)) != NULL) {
+	// Send as long as the pipe stays ready; with a transport that
+	// sends immediately (nni_pipe_try_send), that drains the queue.
+	while (s->wr_ready) {
+		if (nni_lmq_get(&s->wmq, &m) == 0) {
+			// Buffered messages go first.
+			pair1_pipe_send(p, m);
+			if ((a = nni_list_first(&s->waq)) != NULL) {
+				// Move a waiting sender into the buffer.
+				nni_aio_list_remove(a);
+				m = nni_aio_get_msg(a);
+				nni_aio_set_msg(a, NULL);
+				nni_aio_completions_add(
+				    &done, a, 0, nni_msg_len(m));
+				nni_lmq_put(&s->wmq, m);
+			}
+		} else if ((a = nni_list_first(&s->waq)) != NULL) {
+			// Unbuffered, but someone was waiting.
 			nni_aio_list_remove(a);
 			m = nni_aio_get_msg(a);
-			l = nni_msg_len(m);
-			nni_lmq_put(&s->wmq, m);
+			nni_aio_set_msg(a, NULL);
+			nni_aio_completions_add(&done, a, 0, nni_msg_len(m));
+			pair1_pipe_send(p, m);
+		} else {
+			break;
 		}
-
-	} else if ((a = nni_list_first(&s->waq)) != NULL) {
-		// Looks like we had the unbuffered case, but
-		// someone was waiting.
-		nni_aio_list_remove(a);
-
-		m = nni_aio_get_msg(a);
-		l = nni_msg_len(m);
-		pair1_pipe_send(p, m);
 	}
 
 	// if we were blocked before, but not now, update.
@@ -416,11 +423,7 @@ pair1_send_sched(pair1_sock *s)
 	}
 
 	nni_mtx_unlock(&s->mtx);
-
-	if (a != NULL) {
-		nni_aio_set_msg(a, NULL);
-		nni_aio_finish_sync(a, 0, l);
-	}
+	nni_aio_completions_run(&done);
 }
 
 static void
@@ -516,6 +519,11 @@ pair1_pipe_send(pair1_pipe *p, nni_msg *m)
 inject:
 #endif
 
+	// Fast path: if the transport can send it right now, the pipe stays
+	// ready and no completion is needed.
+	if (nni_pipe_try_send(p->pipe, m) == 0) {
+		return;
+	}
 	nni_aio_set_msg(&p->aio_send, m);
 	nni_pipe_send(p->pipe, &p->aio_send);
 	s->wr_ready = false;
@@ -567,12 +575,12 @@ inject:
 	nni_mtx_lock(&s->mtx);
 	if (s->wr_ready) {
 		pair1_pipe *p = s->p;
-		if (nni_lmq_full(&s->wmq)) {
-			nni_pollable_clear(&s->writable);
-		}
 		nni_aio_set_msg(aio, NULL);
 		nni_aio_finish(aio, 0, len);
 		pair1_pipe_send(p, m);
+		if ((!s->wr_ready) && nni_lmq_full(&s->wmq)) {
+			nni_pollable_clear(&s->writable);
+		}
 		nni_mtx_unlock(&s->mtx);
 		return;
 	}
