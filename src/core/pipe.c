@@ -123,6 +123,26 @@ nni_pipe_send(nni_pipe *p, nni_aio *aio)
 	p->p_tran_ops.p_send(p->p_tran_data, aio);
 }
 
+int
+nni_pipe_try_send(nni_pipe *p, nni_msg *m)
+{
+	if (p->p_tran_ops.p_try_send == NULL) {
+		return (NNG_ENOTSUP);
+	}
+	return (p->p_tran_ops.p_try_send(p->p_tran_data, m));
+}
+
+int
+nni_pipe_try_recv(nni_pipe *p, nni_msg **mp)
+{
+	if ((p->p_tran_ops.p_try_recv == NULL) ||
+	    (p->p_tran_ops.p_try_recv(p->p_tran_data, mp) != 0)) {
+		return (NNG_EAGAIN);
+	}
+	nni_msg_set_pipe(*mp, p->p_id);
+	return (0);
+}
+
 // nni_pipe_close closes the underlying connection.  It is expected that
 // subsequent attempts to receive or send (including any waiting receive) will
 // simply return NNG_ECLOSED.

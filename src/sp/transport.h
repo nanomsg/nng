@@ -121,6 +121,14 @@ struct nni_sp_pipe_ops {
 	// the message (nng_msg_free()) when it is finished with it.
 	void (*p_send)(void *, nni_aio *);
 
+	// p_try_send and p_try_recv are optional.  They send a message at
+	// once, or take one that has already arrived, without any aio, and
+	// return 0; or else an error (the caller keeps the message, or
+	// uses p_recv).  They may be called with protocol locks held.
+	// p_try_recv is not used while a p_recv is outstanding.
+	int (*p_try_send)(void *, nni_msg *);
+	int (*p_try_recv)(void *, nni_msg **);
+
 	// p_recv schedules a message receive. This will be performed
 	// even for cases where no data is expected, to allow detection
 	// of a remote disconnect.

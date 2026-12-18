@@ -24,6 +24,10 @@
 extern void nni_pipe_recv(nni_pipe *, nni_aio *);
 extern void nni_pipe_send(nni_pipe *, nni_aio *);
 
+// See p_try_send and p_try_recv; try_recv also sets the pipe ID.
+extern int nni_pipe_try_send(nni_pipe *, nni_msg *);
+extern int nni_pipe_try_recv(nni_pipe *, nni_msg **);
+
 // Pipe operations that protocols use.
 extern uint32_t nni_pipe_id(nni_pipe *);
 
