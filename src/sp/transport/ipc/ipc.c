@@ -48,6 +48,7 @@ struct ipc_pipe {
 	nni_aio         neg_aio;
 	nni_msg        *rx_msg;
 	nni_mtx         mtx;
+	nni_msg        *txtail; // message try_send wrote only partly
 };
 
 struct ipc_ep {
@@ -157,6 +158,7 @@ ipc_pipe_fini(void *arg)
 	if (p->rx_msg) {
 		nni_msg_free(p->rx_msg);
 	}
+	nni_msg_free(p->txtail);
 	nni_mtx_fini(&p->mtx);
 	NNI_FREE_STRUCT(p);
 }
@@ -296,6 +298,26 @@ ipc_pipe_send_cb(void *arg)
 	nni_aio  *tx_aio = &p->tx_aio;
 
 	nni_mtx_lock(&p->mtx);
+	if ((msg = p->txtail) != NULL) {
+		if ((rv = nni_aio_result(tx_aio)) == 0) {
+			nni_aio_iov_advance(tx_aio, nni_aio_count(tx_aio));
+			if (nni_aio_iov_count(tx_aio) > 0) {
+				nng_stream_send(p->conn, tx_aio);
+				nni_mtx_unlock(&p->mtx);
+				return;
+			}
+			ipc_pipe_send_start(p);
+		}
+		p->txtail = NULL;
+		nni_mtx_unlock(&p->mtx);
+		nni_msg_free(msg);
+		if (rv != 0) {
+			// The protocol sees the error on its next operation.
+			nni_pipe_bump_error(p->pipe, rv);
+			nng_stream_close(p->conn);
+		}
+		return;
+	}
 	if ((rv = nni_aio_result(tx_aio)) != 0) {
 		nni_pipe_bump_error(p->pipe, rv);
 		// Intentionally we do not queue up another transfer.
@@ -464,7 +486,7 @@ ipc_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	// If this is being sent, then cancel the pending transfer.
 	// The callback on the tx_aio will cause the user aio to
 	// be canceled too.
-	if (nni_list_first(&p->send_q) == aio) {
+	if ((nni_list_first(&p->send_q) == aio) && (p->txtail == NULL)) {
 		nni_aio_abort(&p->tx_aio, rv);
 		nni_mtx_unlock(&p->mtx);
 		return;
@@ -475,14 +497,33 @@ ipc_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	nni_aio_finish_error(aio, rv);
 }
 
+static unsigned
+ipc_pipe_send_iov(ipc_pipe *p, nni_msg *msg, nni_iov *iov)
+{
+	unsigned nio = 1;
+
+	p->tx_head[0] = 1; // message type, 1.
+	NNI_PUT64(p->tx_head + 1, nni_msg_len(msg) + nni_msg_header_len(msg));
+	iov[0].iov_buf = p->tx_head;
+	iov[0].iov_len = sizeof(p->tx_head);
+	if (nni_msg_header_len(msg) > 0) {
+		iov[nio].iov_buf = nni_msg_header(msg);
+		iov[nio].iov_len = nni_msg_header_len(msg);
+		nio++;
+	}
+	if (nni_msg_len(msg) > 0) {
+		iov[nio].iov_buf = nni_msg_body(msg);
+		iov[nio].iov_len = nni_msg_len(msg);
+		nio++;
+	}
+	return (nio);
+}
+
 static void
 ipc_pipe_send_start(ipc_pipe *p)
 {
 	nni_aio *aio;
-	nni_msg *msg;
-	int      nio;
 	nni_iov  iov[3];
-	uint64_t len;
 
 	if (p->closed) {
 		while ((aio = nni_list_first(&p->send_q)) != NULL) {
@@ -496,28 +537,44 @@ ipc_pipe_send_start(ipc_pipe *p)
 	}
 
 	// This runs to send the message.
-	msg = nni_aio_get_msg(aio);
-	len = nni_msg_len(msg) + nni_msg_header_len(msg);
-
-	p->tx_head[0] = 1; // message type, 1.
-	NNI_PUT64(p->tx_head + 1, len);
-
-	nio            = 0;
-	iov[0].iov_buf = p->tx_head;
-	iov[0].iov_len = sizeof(p->tx_head);
-	nio++;
-	if (nni_msg_header_len(msg) > 0) {
-		iov[nio].iov_buf = nni_msg_header(msg);
-		iov[nio].iov_len = nni_msg_header_len(msg);
-		nio++;
-	}
-	if (nni_msg_len(msg) > 0) {
-		iov[nio].iov_buf = nni_msg_body(msg);
-		iov[nio].iov_len = nni_msg_len(msg);
-		nio++;
-	}
-	nni_aio_set_iov(&p->tx_aio, nio, iov);
+	nni_aio_set_iov(
+	    &p->tx_aio, ipc_pipe_send_iov(p, nni_aio_get_msg(aio), iov), iov);
 	nng_stream_send(p->conn, &p->tx_aio);
+}
+
+// Send at once from the caller's thread, if nothing is queued and the
+// connection takes data now: no aio, no completion.  If only part is
+// written, the rest goes out in the background (txtail).
+static int
+ipc_pipe_try_send(void *arg, nni_msg *msg)
+{
+	ipc_pipe *p = arg;
+	nni_iov   iov[3];
+	unsigned  niov;
+	size_t    sent;
+
+	nni_mtx_lock(&p->mtx);
+	if (p->closed || (p->txtail != NULL) || !nni_list_empty(&p->send_q)) {
+		nni_mtx_unlock(&p->mtx);
+		return (NNG_EAGAIN);
+	}
+	niov = ipc_pipe_send_iov(p, msg, iov);
+	if ((nni_stream_try_send(p->conn, iov, niov, &sent) != 0) ||
+	    (sent == 0)) {
+		nni_mtx_unlock(&p->mtx);
+		return (NNG_EAGAIN);
+	}
+	nni_pipe_bump_tx(p->pipe, nni_msg_len(msg));
+	nni_aio_set_iov(&p->tx_aio, niov, iov);
+	nni_aio_iov_advance(&p->tx_aio, sent);
+	if (nni_aio_iov_count(&p->tx_aio) > 0) {
+		p->txtail = msg;
+		nng_stream_send(p->conn, &p->tx_aio);
+		msg = NULL;
+	}
+	nni_mtx_unlock(&p->mtx);
+	nni_msg_free(msg);
+	return (0);
 }
 
 static void
@@ -540,7 +597,7 @@ ipc_pipe_send(void *arg, nni_aio *aio)
 		return;
 	}
 	nni_list_append(&p->send_q, aio);
-	if (nni_list_first(&p->send_q) == aio) {
+	if ((nni_list_first(&p->send_q) == aio) && (p->txtail == NULL)) {
 		ipc_pipe_send_start(p);
 	}
 	nni_mtx_unlock(&p->mtx);
@@ -1029,14 +1086,15 @@ ipc_pipe_get(void *arg, const char *name, void *buf, size_t *szp, nni_type t)
 }
 
 static nni_sp_pipe_ops ipc_tran_pipe_ops = {
-	.p_init   = ipc_pipe_init,
-	.p_fini   = ipc_pipe_fini,
-	.p_stop   = ipc_pipe_stop,
-	.p_send   = ipc_pipe_send,
-	.p_recv   = ipc_pipe_recv,
-	.p_close  = ipc_pipe_close,
-	.p_peer   = ipc_pipe_peer,
-	.p_getopt = ipc_pipe_get,
+	.p_init     = ipc_pipe_init,
+	.p_fini     = ipc_pipe_fini,
+	.p_stop     = ipc_pipe_stop,
+	.p_send     = ipc_pipe_send,
+	.p_try_send = ipc_pipe_try_send,
+	.p_recv     = ipc_pipe_recv,
+	.p_close    = ipc_pipe_close,
+	.p_peer     = ipc_pipe_peer,
+	.p_getopt   = ipc_pipe_get,
 };
 
 static const nni_option ipc_ep_options[] = {
