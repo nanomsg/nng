@@ -99,6 +99,12 @@ extern void *nni_http_conn_get_ctx(nni_http_conn *);
 extern int nni_http_conn_init(nni_http_conn **, nng_stream *);
 
 extern void nni_http_conn_close(nni_http_conn *);
+
+// nni_http_conn_stream is for taking over the connection (after an
+// upgrade, with no HTTP I/O outstanding): it returns it, after moving up
+// to *szp bytes already read past the HTTP message into buf (*szp is set
+// to how many).
+extern nng_stream *nni_http_conn_stream(nni_http_conn *, void *, size_t *);
 extern void nni_http_conn_fini(nni_http_conn *);
 extern int  nni_http_conn_getopt(
      nni_http_conn *, const char *, void *, size_t *, nni_type);

@@ -632,6 +632,19 @@ nni_http_write_full(nni_http_conn *conn, nni_aio *aio)
 	nni_mtx_unlock(&conn->mtx);
 }
 
+nng_stream *
+nni_http_conn_stream(nni_http_conn *conn, void *buf, size_t *szp)
+{
+	nni_mtx_lock(&conn->mtx);
+	if (*szp > conn->rd_put - conn->rd_get) {
+		*szp = conn->rd_put - conn->rd_get;
+	}
+	memcpy(buf, conn->rd_buf + conn->rd_get, *szp);
+	conn->rd_get += *szp;
+	nni_mtx_unlock(&conn->mtx);
+	return (conn->sock);
+}
+
 int
 nni_http_conn_getopt(
     nni_http_conn *conn, const char *name, void *buf, size_t *szp, nni_type t)
