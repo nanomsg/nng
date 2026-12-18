@@ -361,11 +361,43 @@ bus0_recv_cancel(nng_aio *aio, void *arg, int rv)
 	nni_mtx_unlock(&s->mtx);
 }
 
+// Resume paused pipes while there is room in the receive queue: take
+// their held message, plus any that have already arrived.  Called with
+// the lock held.
+static void
+bus0_recv_resume(bus0_sock *s)
+{
+	bus0_pipe *p;
+	nni_msg   *m;
+
+	while (!nni_lmq_full(&s->recv_msgs) &&
+	    ((p = nni_list_first(&s->recv_paused)) != NULL)) {
+		nni_list_remove(&s->recv_paused, p);
+		m          = p->pending;
+		p->pending = NULL;
+		do {
+			if (nni_lmq_full(&s->recv_msgs)) {
+				p->pending = m; // still no room: stay paused
+				nni_list_append(&s->recv_paused, p);
+				break;
+			}
+			nni_lmq_put(&s->recv_msgs, m);
+			if (nni_pipe_try_recv(p->pipe, &m) != 0) {
+				bus0_pipe_recv(p);
+				break;
+			}
+			if (s->raw) {
+				nni_msg_header_append_u32(
+				    m, nni_pipe_id(p->pipe));
+			}
+		} while (true);
+	}
+}
+
 static void
 bus0_sock_recv(void *arg, nni_aio *aio)
 {
 	bus0_sock *s = arg;
-	bus0_pipe *p;
 	nni_msg   *msg;
 
 	if (nni_aio_begin(aio) != 0) {
@@ -387,13 +419,7 @@ again:
 	}
 
 	(void) nni_lmq_get(&s->recv_msgs, &msg);
-	if ((p = nni_list_first(&s->recv_paused)) != NULL) {
-		// There is room now for the message of a paused pipe.
-		nni_list_remove(&s->recv_paused, p);
-		nni_lmq_put(&s->recv_msgs, p->pending);
-		p->pending = NULL;
-		bus0_pipe_recv(p);
-	}
+	bus0_recv_resume(s);
 
 	if (nni_lmq_empty(&s->recv_msgs)) {
 		nni_pollable_clear(&s->can_recv);
