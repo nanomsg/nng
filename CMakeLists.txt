@@ -138,6 +138,12 @@ if (NNG_MAX_TASKQ_THREADS)
     add_definitions(-DNNG_MAX_TASKQ_THREADS=${NNG_MAX_TASKQ_THREADS})
 endif ()
 
+set(NNG_INPROC_QUEUE_LEN 0 CACHE STRING "Messages buffered per inproc pipe direction, 0 for unbuffered")
+mark_as_advanced(NNG_INPROC_QUEUE_LEN)
+if (NNG_INPROC_QUEUE_LEN)
+    add_definitions(-DNNG_INPROC_QUEUE_LEN=${NNG_INPROC_QUEUE_LEN})
+endif ()
+
 # Expire threads. This runs the timeout handling, and having more of them
 # reduces contention on the common locks used for aio expiration.
 set(NNG_NUM_EXPIRE_THREADS 0 CACHE STRING "Fixed number of expire threads, 0 for automatic")

@@ -37,12 +37,34 @@ struct inproc_pipe {
 	uint16_t      proto;
 };
 
+// Each direction of a connection has a queue.  Like a socket buffer, it
+// holds up to INPROC_QUEUE_LEN messages, so a sender need not wait for
+// the receiver.  Messages for posted receives are delivered by a task, which
+// completes them synchronously in a loop (the protocol's callback normally
+// posts the next receive, which the loop then serves), so that a stream of
+// messages costs one thread handoff per burst rather than two per
+// message.
 struct inproc_queue {
-	nni_list readers;
-	nni_list writers;
+	nni_list readers; // receive aios waiting for messages
+	nni_list writers; // send aios waiting for room
+	nni_lmq  mq;      // queued messages
 	nni_mtx  lock;
+	nni_task task;      // delivers queued messages to readers
+	bool     scheduled; // task dispatched or running
 	bool     closed;
 };
+
+// The queue length is set at build time (the NNG_INPROC_QUEUE_LEN CMake
+// option).  The default, 0, keeps inproc unbuffered: a send completes
+// only once the receiving protocol takes the message.  Buffering (e.g.
+// 256) is faster, but a sender no longer waits for the receiver until
+// the queue is full, as with TCP.
+#ifndef NNG_INPROC_QUEUE_LEN
+#define NNG_INPROC_QUEUE_LEN 0
+#endif
+
+// The most messages the delivery task completes before yielding.
+#define INPROC_DELIVER_BATCH 256
 
 // inproc_pair represents a pair of pipes.  Because we control both
 // sides of the pipes, we can allocate and free this in one structure.
@@ -86,7 +108,11 @@ static void
 inproc_pair_destroy(inproc_pair *pair)
 {
 	for (int i = 0; i < 2; i++) {
-		nni_mtx_fini(&pair->queues[i].lock);
+		inproc_queue *q = &pair->queues[i];
+		nni_task_wait(&q->task);
+		nni_task_fini(&q->task);
+		nni_lmq_fini(&q->mq);
+		nni_mtx_fini(&q->lock);
 	}
 	NNI_FREE_STRUCT(pair);
 }
@@ -139,51 +165,129 @@ inproc_queue_run_closed(inproc_queue *queue)
 		nni_aio_list_remove(aio);
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 	}
+	nni_lmq_flush(&queue->mq);
 }
 
+// Move messages from waiting writers into the queue while there is room.
+// The writers are completed through done (synchronously by the caller
+// after dropping the lock), or asynchronously if done is NULL.
 static void
-inproc_queue_run(inproc_queue *queue)
+inproc_queue_fill(inproc_queue *queue, nni_aio_completions *done)
+{
+	nni_aio *wr;
+	while (!nni_lmq_full(&queue->mq) &&
+	    ((wr = nni_list_first(&queue->writers)) != NULL)) {
+		nni_msg *msg = nni_aio_get_msg(wr);
+		size_t   len = nni_msg_len(msg) + nni_msg_header_len(msg);
+		nni_aio_list_remove(wr);
+		nni_aio_set_msg(wr, NULL);
+		nni_lmq_put(&queue->mq, msg);
+		if (done != NULL) {
+			nni_aio_completions_add(done, wr, 0, len);
+		} else {
+			nni_aio_finish(wr, 0, len);
+		}
+	}
+}
+
+// Take the next message from the queue, made ready for the receiver.
+static nni_msg *
+inproc_queue_get(inproc_queue *queue, nni_aio_completions *done)
+{
+	nni_msg *msg;
+	nni_msg *pu;
+	nni_aio *wr;
+
+	for (;;) {
+		if (nni_lmq_get(&queue->mq, &msg) == 0) {
+			inproc_queue_fill(queue, done);
+		} else if ((wr = nni_list_first(&queue->writers)) != NULL) {
+			// Unbuffered (queue length 0), or the queue was empty:
+			// take the message directly from a waiting writer.
+			size_t len;
+			msg = nni_aio_get_msg(wr);
+			len = nni_msg_len(msg) + nni_msg_header_len(msg);
+			nni_aio_list_remove(wr);
+			nni_aio_set_msg(wr, NULL);
+			if (done != NULL) {
+				nni_aio_completions_add(done, wr, 0, len);
+			} else {
+				nni_aio_finish(wr, 0, len);
+			}
+		} else {
+			return (NULL);
+		}
+		// The receiver needs an exclusive copy of the message, with
+		// the header pulled up into the body, to match protocol
+		// expectations.
+		if ((pu = nni_msg_pull_up(msg)) != NULL) {
+			return (pu);
+		}
+		nni_msg_free(msg);
+	}
+}
+
+// Start the delivery task if there is anything to deliver.  Called with
+// the lock held.
+static void
+inproc_queue_kick(inproc_queue *queue)
 {
 	if (queue->closed) {
 		inproc_queue_run_closed(queue);
+		return;
 	}
-	for (;;) {
-		nni_aio *rd;
-		nni_aio *wr;
-		nni_msg *msg;
-		nni_msg *pu;
+	if (!queue->scheduled && !nni_list_empty(&queue->readers) &&
+	    (!nni_lmq_empty(&queue->mq) || !nni_list_empty(&queue->writers))) {
+		queue->scheduled = true;
+		nni_task_dispatch(&queue->task);
+	}
+}
 
-		if (((rd = nni_list_first(&queue->readers)) == NULL) ||
-		    ((wr = nni_list_first(&queue->writers)) == NULL)) {
+static void
+inproc_queue_deliver(void *arg)
+{
+	inproc_queue *queue = arg;
+	int           n     = 0;
+
+	nni_mtx_lock(&queue->lock);
+	for (;;) {
+		nni_aio_completions done;
+		nni_aio            *rd;
+		nni_msg            *msg;
+
+		if (queue->closed) {
+			inproc_queue_run_closed(queue);
+			break;
+		}
+		if ((rd = nni_list_first(&queue->readers)) == NULL) {
+			break;
+		}
+		nni_aio_completions_init(&done);
+		if ((msg = inproc_queue_get(queue, &done)) == NULL) {
+			break;
+		}
+		if (++n > INPROC_DELIVER_BATCH) {
+			// Deliver this one, then yield to other tasks while
+			// staying scheduled.
+			nni_aio_list_remove(rd);
+			nni_task_dispatch(&queue->task);
+			nni_mtx_unlock(&queue->lock);
+			nni_aio_completions_run(&done);
+			nni_aio_set_msg(rd, msg);
+			nni_aio_finish_sync(rd, 0, nni_msg_len(msg));
 			return;
 		}
-
-		msg = nni_aio_get_msg(wr);
-		NNI_ASSERT(msg != NULL);
-
-		// At this point, we pass success back to the caller.  If
-		// we drop the message for any reason, its accounted on the
-		// receiver side.
-		nni_aio_list_remove(wr);
-		nni_aio_set_msg(wr, NULL);
-		nni_aio_finish(
-		    wr, 0, nni_msg_len(msg) + nni_msg_header_len(msg));
-
-		// TODO: We could check the max receive size here.
-
-		// Now the receive side.  We need to ensure that we have
-		// an exclusive copy of the message, and pull the header
-		// up into the body to match protocol expectations.
-		if ((pu = nni_msg_pull_up(msg)) == NULL) {
-			nni_msg_free(msg);
-			continue;
-		}
-		msg = pu;
-
 		nni_aio_list_remove(rd);
+		nni_mtx_unlock(&queue->lock);
+
+		nni_aio_completions_run(&done);
 		nni_aio_set_msg(rd, msg);
-		nni_aio_finish(rd, 0, nni_msg_len(msg));
+		nni_aio_finish_sync(rd, 0, nni_msg_len(msg));
+
+		nni_mtx_lock(&queue->lock);
 	}
+	queue->scheduled = false;
+	nni_mtx_unlock(&queue->lock);
 }
 
 static void
@@ -204,24 +308,42 @@ inproc_pipe_send(void *arg, nni_aio *aio)
 {
 	inproc_pipe  *pipe  = arg;
 	inproc_queue *queue = pipe->send_queue;
+	nni_msg      *msg   = nni_aio_get_msg(aio);
 	int           rv;
 
 	if (nni_aio_begin(aio) != 0) {
 		// No way to give the message back to the protocol, so
 		// we just discard it silently to prevent it from leaking.
-		nni_msg_free(nni_aio_get_msg(aio));
+		nni_msg_free(msg);
 		nni_aio_set_msg(aio, NULL);
 		return;
 	}
 
 	nni_mtx_lock(&queue->lock);
+	if (queue->closed) {
+		nni_mtx_unlock(&queue->lock);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+		return;
+	}
+	if (nni_list_empty(&queue->writers) && !nni_lmq_full(&queue->mq)) {
+		// Room in the queue: done.  (The caller may hold locks,
+		// so the completion is asynchronous.)  Once queued, the
+		// message belongs to the receiver: take its size first.
+		size_t len = nni_msg_len(msg) + nni_msg_header_len(msg);
+		nni_lmq_put(&queue->mq, msg);
+		nni_aio_set_msg(aio, NULL);
+		inproc_queue_kick(queue);
+		nni_mtx_unlock(&queue->lock);
+		nni_aio_finish(aio, 0, len);
+		return;
+	}
 	if ((rv = nni_aio_schedule(aio, inproc_queue_cancel, queue)) != 0) {
 		nni_mtx_unlock(&queue->lock);
 		nni_aio_finish_error(aio, rv);
 		return;
 	}
 	nni_aio_list_append(&queue->writers, aio);
-	inproc_queue_run(queue);
+	inproc_queue_kick(queue);
 	nni_mtx_unlock(&queue->lock);
 }
 
@@ -243,7 +365,7 @@ inproc_pipe_recv(void *arg, nni_aio *aio)
 		return;
 	}
 	nni_aio_list_append(&queue->readers, aio);
-	inproc_queue_run(queue);
+	inproc_queue_kick(queue);
 	nni_mtx_unlock(&queue->lock);
 }
 
@@ -408,9 +530,13 @@ inproc_accept_clients(inproc_ep *srv)
 				continue;
 			}
 			for (int i = 0; i < 2; i++) {
-				nni_aio_list_init(&pair->queues[i].readers);
-				nni_aio_list_init(&pair->queues[i].writers);
-				nni_mtx_init(&pair->queues[i].lock);
+				inproc_queue *q = &pair->queues[i];
+				nni_aio_list_init(&q->readers);
+				nni_aio_list_init(&q->writers);
+				nni_mtx_init(&q->lock);
+				nni_lmq_init(&q->mq, NNG_INPROC_QUEUE_LEN);
+				nni_task_init(
+				    &q->task, NULL, inproc_queue_deliver, q);
 			}
 			nni_atomic_init(&pair->ref);
 			nni_atomic_set(&pair->ref, 2);
