@@ -361,6 +361,29 @@ ws_frame_fini(ws_frame *frame)
 	NNI_FREE_STRUCT(frame);
 }
 
+// XOR the payload with the mask, eight bytes at a time.
+static void
+ws_mask_bytes(uint8_t *buf, size_t len, const uint8_t *mask)
+{
+	uint8_t  m[8];
+	uint64_t m64;
+	size_t   i;
+
+	for (i = 0; i < 8; i++) {
+		m[i] = mask[i & 3];
+	}
+	memcpy(&m64, m, sizeof(m64));
+	for (i = 0; i + 8 <= len; i += 8) {
+		uint64_t v;
+		memcpy(&v, buf + i, sizeof(v));
+		v ^= m64;
+		memcpy(buf + i, &v, sizeof(v));
+	}
+	for (; i < len; i++) {
+		buf[i] ^= m[i & 7];
+	}
+}
+
 static void
 ws_mask_frame(ws_frame *frame)
 {
@@ -371,9 +394,7 @@ ws_mask_frame(ws_frame *frame)
 	}
 	r = nni_random();
 	NNI_PUT32(frame->mask, r);
-	for (size_t i = 0; i < frame->len; i++) {
-		frame->buf[i] ^= frame->mask[i % 4];
-	}
+	ws_mask_bytes(frame->buf, frame->len, frame->mask);
 	memcpy(frame->head + frame->hlen, frame->mask, 4);
 	frame->hlen += 4;
 	frame->head[1] |= 0x80; // set masked bit
@@ -387,9 +408,7 @@ ws_unmask_frame(ws_frame *frame)
 	if (!frame->masked) {
 		return;
 	}
-	for (size_t i = 0; i < frame->len; i++) {
-		frame->buf[i] ^= frame->mask[i % 4];
-	}
+	ws_mask_bytes(frame->buf, frame->len, frame->mask);
 	frame->hlen -= 4;
 	frame->head[1] &= 0x7f; // clear masked bit
 	frame->masked = false;
