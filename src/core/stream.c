@@ -641,3 +641,17 @@ nng_stream_listener_set_addr(
 	return (
 	    nni_stream_listener_set(l, n, v, sizeof(*v), NNI_TYPE_SOCKADDR));
 }
+
+int
+nni_stream_try_send(nng_stream *s, const nni_iov *iov, unsigned n, size_t *sz)
+{
+	*sz = 0;
+	return (s->s_try_send ? s->s_try_send(s, iov, n, sz) : NNG_ENOTSUP);
+}
+
+int
+nni_stream_try_recv(nng_stream *s, const nni_iov *iov, unsigned n, size_t *sz)
+{
+	*sz = 0;
+	return (s->s_try_recv ? s->s_try_recv(s, iov, n, sz) : NNG_ENOTSUP);
+}
