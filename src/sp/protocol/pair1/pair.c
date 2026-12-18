@@ -301,16 +301,49 @@ pair1_pipe_close(void *arg)
 	nni_aio_close(&p->aio_recv);
 }
 
+// Check and prepare a received message: strip the hop count from the
+// body into the header.  Returns 0 if the message is to be delivered,
+// NNG_EAGAIN if it was dropped (TTL), or NNG_EPROTO if it was malformed
+// (dropped; the pipe should be closed).
+static int
+pair1_rx_check(pair1_sock *s, nni_msg *msg)
+{
+	uint32_t hdr;
+	size_t   len = nni_msg_len(msg);
+
+	// If the message is missing the hop count header, scrap it.
+	if ((len < sizeof(uint32_t)) ||
+	    ((hdr = nni_msg_trim_u32(msg)) > 0xff)) {
+		BUMP_STAT(&s->stat_rx_malformed);
+		nni_msg_free(msg);
+		return (NNG_EPROTO);
+	}
+
+	// If we bounced too many times, discard the message, but
+	// keep getting more.
+	if ((int) hdr > nni_atomic_get(&s->ttl)) {
+		BUMP_STAT(&s->stat_ttl_drop);
+		nni_msg_free(msg);
+		return (NNG_EAGAIN);
+	}
+
+	nni_sock_bump_rx(s->sock, len);
+
+	// Store the hop count in the header.
+	nni_msg_header_append_u32(msg, hdr);
+	return (0);
+}
+
 static void
 pair1_pipe_recv_cb(void *arg)
 {
 	pair1_pipe *p = arg;
 	pair1_sock *s = p->pair;
 	nni_msg    *msg;
-	uint32_t    hdr;
 	nni_pipe   *pipe = p->pipe;
 	size_t      len;
 	nni_aio    *a;
+	int         rv;
 
 	if (nni_aio_result(&p->aio_recv) != 0) {
 		nni_pipe_close(p->pipe);
@@ -323,29 +356,16 @@ pair1_pipe_recv_cb(void *arg)
 	nni_msg_set_pipe(msg, nni_pipe_id(p->pipe));
 	len = nni_msg_len(msg);
 
-	// If the message is missing the hop count header, scrap it.
-	if ((len < sizeof(uint32_t)) ||
-	    ((hdr = nni_msg_trim_u32(msg)) > 0xff)) {
-		BUMP_STAT(&s->stat_rx_malformed);
-		nni_msg_free(msg);
+	if ((rv = pair1_rx_check(s, msg)) == NNG_EPROTO) {
+		nni_aio_set_msg(&p->aio_recv, NULL);
 		nni_pipe_close(pipe);
 		return;
 	}
-
-	// If we bounced too many times, discard the message, but
-	// keep getting more.
-	if ((int) hdr > nni_atomic_get(&s->ttl)) {
-		BUMP_STAT(&s->stat_ttl_drop);
-		nni_msg_free(msg);
+	if (rv != 0) {
 		nni_aio_set_msg(&p->aio_recv, NULL);
 		nni_pipe_recv(pipe, &p->aio_recv);
 		return;
 	}
-
-	nni_sock_bump_rx(s->sock, len);
-
-	// Store the hop count in the header.
-	nni_msg_header_append_u32(msg, hdr);
 
 	nni_mtx_lock(&s->mtx);
 
