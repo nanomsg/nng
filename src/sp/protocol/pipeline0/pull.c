@@ -243,12 +243,19 @@ pull0_sock_recv(void *arg, nni_aio *aio)
 	}
 
 	nni_list_remove(&s->pl, p);
+	nni_aio_finish_msg(aio, p->m);
+	p->m = NULL;
+	// If the next message has already arrived, take it now, and keep
+	// the pipe ready (at the end of the list, to rotate among pipes).
+	if (nni_pipe_try_recv(p->p, &p->m) == 0) {
+		nni_list_append(&s->pl, p);
+	} else {
+		p->m = NULL;
+		nni_pipe_recv(p->p, &p->aio);
+	}
 	if (nni_list_empty(&s->pl)) {
 		nni_pollable_clear(&s->readable);
 	}
-	nni_aio_finish_msg(aio, p->m);
-	p->m = NULL;
-	nni_pipe_recv(p->p, &p->aio);
 	nni_mtx_unlock(&s->m);
 }
 
