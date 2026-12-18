@@ -59,6 +59,18 @@ wstran_pipe_recv(void *arg, nni_aio *aio)
 	nng_stream_recv(((ws_pipe *) arg)->ws, aio);
 }
 
+static int
+wstran_pipe_try_send(void *arg, nni_msg *msg)
+{
+	return (nni_ws_try_send(((ws_pipe *) arg)->ws, msg));
+}
+
+static int
+wstran_pipe_try_recv(void *arg, nni_msg **msgp)
+{
+	return (nni_ws_try_recv(((ws_pipe *) arg)->ws, msgp));
+}
+
 static void
 wstran_pipe_stop(void *arg)
 {
@@ -219,14 +231,16 @@ wstran_pipe_getopt(
 }
 
 static nni_sp_pipe_ops ws_pipe_ops = {
-	.p_init   = wstran_pipe_init,
-	.p_fini   = wstran_pipe_fini,
-	.p_stop   = wstran_pipe_stop,
-	.p_send   = wstran_pipe_send,
-	.p_recv   = wstran_pipe_recv,
-	.p_close  = wstran_pipe_close,
-	.p_peer   = wstran_pipe_peer,
-	.p_getopt = wstran_pipe_getopt,
+	.p_init     = wstran_pipe_init,
+	.p_fini     = wstran_pipe_fini,
+	.p_stop     = wstran_pipe_stop,
+	.p_send     = wstran_pipe_send,
+	.p_recv     = wstran_pipe_recv,
+	.p_try_send = wstran_pipe_try_send,
+	.p_try_recv = wstran_pipe_try_recv,
+	.p_close    = wstran_pipe_close,
+	.p_peer     = wstran_pipe_peer,
+	.p_getopt   = wstran_pipe_getopt,
 };
 
 static void
