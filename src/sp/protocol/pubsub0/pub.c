@@ -197,17 +197,27 @@ pub0_pipe_send_cb(void *arg)
 	}
 
 	nni_mtx_lock(&sock->mtx);
-	if (p->closed) {
-		nni_mtx_unlock(&sock->mtx);
-		return;
-	}
-	if (nni_lmq_get(&p->sendq, &msg) == 0) {
-		nni_aio_set_msg(&p->aio_send, msg);
-		nni_pipe_send(p->pipe, &p->aio_send);
-	} else {
-		p->busy = false;
+	for (;;) {
+		if (p->closed) {
+			nni_mtx_unlock(&sock->mtx);
+			return;
+		}
+		if (nni_lmq_get(&p->sendq, &msg) != 0) {
+			p->busy = false;
+			nni_mtx_unlock(&sock->mtx);
+			return;
+		}
+		// Send what the transport takes at once (non-blocking).
+		if (nni_pipe_try_send(p->pipe, msg) != 0) {
+			break;
+		}
 	}
 	nni_mtx_unlock(&sock->mtx);
+
+	// Submit outside the lock: a transport may write inline.  (p->busy
+	// is still set, so nothing else touches aio_send.)
+	nni_aio_set_msg(&p->aio_send, msg);
+	nni_pipe_send(p->pipe, &p->aio_send);
 }
 
 static void
@@ -241,7 +251,8 @@ pub0_sock_send(void *arg, nni_aio *aio)
 				nni_msg_free(old);
 			}
 			nni_lmq_put(&p->sendq, msg);
-		} else {
+		} else if (nni_pipe_try_send(p->pipe, msg) != 0) {
+			// Not sent at once (if it was, the pipe stays idle).
 			p->busy = true;
 			nni_aio_set_msg(&p->aio_send, msg);
 			nni_pipe_send(p->pipe, &p->aio_send);
