@@ -278,6 +278,63 @@ ipc_send(void *arg, nni_aio *aio)
 	nni_mtx_unlock(&c->mtx);
 }
 
+// Non-blocking I/O on the caller's thread, unless some is queued.
+static int
+ipc_try_io(ipc_conn *c, const nni_iov *iov, unsigned niov, size_t *np, bool tx)
+{
+	struct iovec  v[8];
+	struct msghdr hdr;
+	ssize_t       n;
+	int           fd;
+
+	*np = 0;
+	if (niov > NNI_NUM_ELEMENTS(v)) {
+		return (NNG_EINVAL);
+	}
+	for (unsigned i = 0; i < niov; i++) {
+		v[i].iov_base = iov[i].iov_buf;
+		v[i].iov_len  = iov[i].iov_len;
+	}
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.msg_iov    = v;
+	hdr.msg_iovlen = niov;
+
+	nni_mtx_lock(&c->mtx);
+	if (c->closed || ((fd = nni_posix_pfd_fd(c->pfd)) < 0)) {
+		nni_mtx_unlock(&c->mtx);
+		return (NNG_ECLOSED);
+	}
+	if (!nni_list_empty(tx ? &c->writeq : &c->readq)) {
+		nni_mtx_unlock(&c->mtx);
+		return (0);
+	}
+	n = tx ? sendmsg(fd, &hdr, MSG_NOSIGNAL) : readv(fd, v, (int) niov);
+	nni_mtx_unlock(&c->mtx);
+	if (n < 0) {
+		return (((errno == EAGAIN) || (errno == EWOULDBLOCK) ||
+		            (errno == EINTR))
+		        ? 0
+		        : nni_plat_errno(errno));
+	}
+	if ((n == 0) && !tx) {
+		return (NNG_ECONNSHUT);
+	}
+	*np = (size_t) n;
+	return (0);
+}
+
+static int
+ipc_try_send(void *arg, const nni_iov *iov, unsigned niov, size_t *np)
+{
+	return (ipc_try_io(arg, iov, niov, np, true));
+}
+
+static int
+ipc_try_recv(void *arg, const nni_iov *iov, unsigned niov, size_t *np)
+{
+	return (ipc_try_io(arg, iov, niov, np, false));
+}
+
 static void
 ipc_recv(void *arg, nni_aio *aio)
 {
@@ -479,6 +536,8 @@ nni_posix_ipc_alloc(nni_ipc_conn **cp, nni_sockaddr *sa, nni_ipc_dialer *d)
 	c->stream.s_free  = ipc_free;
 	c->stream.s_close = ipc_close;
 	c->stream.s_send  = ipc_send;
+	c->stream.s_try_send = ipc_try_send;
+	c->stream.s_try_recv = ipc_try_recv;
 	c->stream.s_recv  = ipc_recv;
 	c->stream.s_get   = ipc_get;
 	c->stream.s_set   = ipc_set;
