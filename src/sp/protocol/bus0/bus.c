@@ -205,13 +205,23 @@ bus0_pipe_send_cb(void *arg)
 	}
 
 	nni_mtx_lock(&s->mtx);
-	if (nni_lmq_get(&p->send_queue, &msg) == 0) {
-		nni_aio_set_msg(&p->aio_send, msg);
-		nni_pipe_send(p->pipe, &p->aio_send);
-	} else {
-		p->busy = false;
+	for (;;) {
+		if (nni_lmq_get(&p->send_queue, &msg) != 0) {
+			p->busy = false;
+			nni_mtx_unlock(&s->mtx);
+			return;
+		}
+		// Send what the transport takes at once (non-blocking).
+		if (nni_pipe_try_send(p->pipe, msg) != 0) {
+			break;
+		}
 	}
 	nni_mtx_unlock(&s->mtx);
+
+	// Submit outside the lock: a transport may write inline.  (p->busy
+	// is still set, so nothing else touches aio_send.)
+	nni_aio_set_msg(&p->aio_send, msg);
+	nni_pipe_send(p->pipe, &p->aio_send);
 }
 
 static void
@@ -298,8 +308,12 @@ bus0_sock_send(void *arg, nni_aio *aio)
 
 		// if the pipe isn't busy, then send this message direct.
 		if (!pipe->busy) {
-			pipe->busy = true;
 			nni_msg_clone(msg);
+			if (nni_pipe_try_send(pipe->pipe, msg) == 0) {
+				// Sent at once; the pipe stays idle.
+				continue;
+			}
+			pipe->busy = true;
 			nni_aio_set_msg(&pipe->aio_send, msg);
 			nni_pipe_send(pipe->pipe, &pipe->aio_send);
 		} else if (!nni_lmq_full(&pipe->send_queue)) {
