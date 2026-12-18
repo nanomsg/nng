@@ -46,6 +46,7 @@ struct tcptran_pipe {
 	nni_aio        *negoaio;
 	nni_msg        *rxmsg;
 	nni_mtx         mtx;
+	nni_msg        *txtail; // message try_send wrote only partly
 };
 
 struct tcptran_ep {
@@ -158,6 +159,7 @@ tcptran_pipe_fini(void *arg)
 	nni_aio_free(p->txaio);
 	nni_aio_free(p->negoaio);
 	nni_msg_free(p->rxmsg);
+	nni_msg_free(p->txtail);
 	nni_mtx_fini(&p->mtx);
 	NNI_FREE_STRUCT(p);
 }
@@ -310,6 +312,26 @@ tcptran_pipe_send_cb(void *arg)
 	nni_aio      *txaio = p->txaio;
 
 	nni_mtx_lock(&p->mtx);
+	if ((msg = p->txtail) != NULL) {
+		if ((rv = nni_aio_result(txaio)) == 0) {
+			nni_aio_iov_advance(txaio, nni_aio_count(txaio));
+			if (nni_aio_iov_count(txaio) > 0) {
+				nng_stream_send(p->conn, txaio);
+				nni_mtx_unlock(&p->mtx);
+				return;
+			}
+			tcptran_pipe_send_start(p);
+		}
+		p->txtail = NULL;
+		nni_mtx_unlock(&p->mtx);
+		nni_msg_free(msg);
+		if (rv != 0) {
+			// The protocol sees the error on its next operation.
+			nni_pipe_bump_error(p->npipe, rv);
+			nng_stream_close(p->conn);
+		}
+		return;
+	}
 	aio = nni_list_first(&p->sendq);
 
 	if ((rv = nni_aio_result(txaio)) != 0) {
@@ -463,7 +485,7 @@ tcptran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	// If this is being sent, then cancel the pending transfer.
 	// The callback on the txaio will cause the user aio to
 	// be canceled too.
-	if (nni_list_first(&p->sendq) == aio) {
+	if ((nni_list_first(&p->sendq) == aio) && (p->txtail == NULL)) {
 		nni_aio_abort(p->txaio, rv);
 		nni_mtx_unlock(&p->mtx);
 		return;
@@ -474,15 +496,32 @@ tcptran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	nni_aio_finish_error(aio, rv);
 }
 
+static unsigned
+tcptran_pipe_send_iov(tcptran_pipe *p, nni_msg *msg, nni_iov *iov)
+{
+	unsigned niov = 1;
+
+	NNI_PUT64(p->txlen, nni_msg_len(msg) + nni_msg_header_len(msg));
+	iov[0].iov_buf = p->txlen;
+	iov[0].iov_len = sizeof(p->txlen);
+	if (nni_msg_header_len(msg) > 0) {
+		iov[niov].iov_buf = nni_msg_header(msg);
+		iov[niov].iov_len = nni_msg_header_len(msg);
+		niov++;
+	}
+	if (nni_msg_len(msg) > 0) {
+		iov[niov].iov_buf = nni_msg_body(msg);
+		iov[niov].iov_len = nni_msg_len(msg);
+		niov++;
+	}
+	return (niov);
+}
+
 static void
 tcptran_pipe_send_start(tcptran_pipe *p)
 {
 	nni_aio *aio;
-	nni_aio *txaio;
-	nni_msg *msg;
-	int      niov;
 	nni_iov  iov[3];
-	uint64_t len;
 
 	if (p->closed) {
 		while ((aio = nni_list_first(&p->sendq)) != NULL) {
@@ -497,28 +536,44 @@ tcptran_pipe_send_start(tcptran_pipe *p)
 	}
 
 	// This runs to send the message.
-	msg = nni_aio_get_msg(aio);
-	len = nni_msg_len(msg) + nni_msg_header_len(msg);
+	nni_aio_set_iov(p->txaio,
+	    tcptran_pipe_send_iov(p, nni_aio_get_msg(aio), iov), iov);
+	nng_stream_send(p->conn, p->txaio);
+}
 
-	NNI_PUT64(p->txlen, len);
+// Send at once from the caller's thread, if nothing is queued and the
+// connection takes data now: no aio, no completion.  If only part is
+// written, the rest goes out in the background (txtail).
+static int
+tcptran_pipe_try_send(void *arg, nni_msg *msg)
+{
+	tcptran_pipe *p = arg;
+	nni_iov       iov[3];
+	unsigned      niov;
+	size_t        sent;
 
-	txaio          = p->txaio;
-	niov           = 0;
-	iov[0].iov_buf = p->txlen;
-	iov[0].iov_len = sizeof(p->txlen);
-	niov++;
-	if (nni_msg_header_len(msg) > 0) {
-		iov[niov].iov_buf = nni_msg_header(msg);
-		iov[niov].iov_len = nni_msg_header_len(msg);
-		niov++;
+	nni_mtx_lock(&p->mtx);
+	if (p->closed || (p->txtail != NULL) || !nni_list_empty(&p->sendq)) {
+		nni_mtx_unlock(&p->mtx);
+		return (NNG_EAGAIN);
 	}
-	if (nni_msg_len(msg) > 0) {
-		iov[niov].iov_buf = nni_msg_body(msg);
-		iov[niov].iov_len = nni_msg_len(msg);
-		niov++;
+	niov = tcptran_pipe_send_iov(p, msg, iov);
+	if ((nni_stream_try_send(p->conn, iov, niov, &sent) != 0) ||
+	    (sent == 0)) {
+		nni_mtx_unlock(&p->mtx);
+		return (NNG_EAGAIN);
 	}
-	nni_aio_set_iov(txaio, niov, iov);
-	nng_stream_send(p->conn, txaio);
+	nni_pipe_bump_tx(p->npipe, nni_msg_len(msg));
+	nni_aio_set_iov(p->txaio, niov, iov);
+	nni_aio_iov_advance(p->txaio, sent);
+	if (nni_aio_iov_count(p->txaio) > 0) {
+		p->txtail = msg;
+		nng_stream_send(p->conn, p->txaio);
+		msg = NULL;
+	}
+	nni_mtx_unlock(&p->mtx);
+	nni_msg_free(msg);
+	return (0);
 }
 
 static void
@@ -541,7 +596,7 @@ tcptran_pipe_send(void *arg, nni_aio *aio)
 		return;
 	}
 	nni_list_append(&p->sendq, aio);
-	if (nni_list_first(&p->sendq) == aio) {
+	if ((nni_list_first(&p->sendq) == aio) && (p->txtail == NULL)) {
 		tcptran_pipe_send_start(p);
 	}
 	nni_mtx_unlock(&p->mtx);
@@ -1142,14 +1197,15 @@ tcptran_ep_accept(void *arg, nni_aio *aio)
 }
 
 static nni_sp_pipe_ops tcptran_pipe_ops = {
-	.p_init   = tcptran_pipe_init,
-	.p_fini   = tcptran_pipe_fini,
-	.p_stop   = tcptran_pipe_stop,
-	.p_send   = tcptran_pipe_send,
-	.p_recv   = tcptran_pipe_recv,
-	.p_close  = tcptran_pipe_close,
-	.p_peer   = tcptran_pipe_peer,
-	.p_getopt = tcptran_pipe_getopt,
+	.p_init     = tcptran_pipe_init,
+	.p_fini     = tcptran_pipe_fini,
+	.p_stop     = tcptran_pipe_stop,
+	.p_send     = tcptran_pipe_send,
+	.p_try_send = tcptran_pipe_try_send,
+	.p_recv     = tcptran_pipe_recv,
+	.p_close    = tcptran_pipe_close,
+	.p_peer     = tcptran_pipe_peer,
+	.p_getopt   = tcptran_pipe_getopt,
 };
 
 static const nni_option tcptran_ep_opts[] = {
