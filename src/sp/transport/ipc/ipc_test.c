@@ -433,6 +433,21 @@ test_ipc_pipe_peer(void)
 #endif // NNG_PLATFORM_POSIX
 }
 
+static void
+test_ipc_rx_sizes(void)
+{
+	// Many small messages per read, sizes around the receive buffer
+	// size (16K), and messages larger than it.
+	static const size_t sizes[] = { 0, 1, 7, 8, 9, 100, 3, 200, 16375,
+		16376, 16377, 16383, 16384, 16385, 60000, 65536, 70000, 5,
+		1024 * 1024 };
+	char               *addr;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_PASS(nuts_check_sizes(
+	    addr, sizes, sizeof(sizes) / sizeof(sizes[0]), 300));
+}
+
 TEST_LIST = {
 	{ "ipc path too long", test_path_too_long },
 	{ "ipc dialer perms", test_ipc_dialer_perms },
@@ -446,5 +461,6 @@ TEST_LIST = {
 	{ "ipc abstract embedded null", test_abstract_null },
 	{ "ipc unix alias", test_unix_alias },
 	{ "ipc peer id", test_ipc_pipe_peer },
+	{ "ipc rx sizes", test_ipc_rx_sizes },
 	{ NULL, NULL },
 };
