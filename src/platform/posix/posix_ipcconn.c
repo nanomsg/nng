@@ -444,9 +444,22 @@ ipc_get_addr(void *arg, void *buf, size_t *szp, nni_type t)
 	return (nni_copyout_sockaddr(&c->sa, buf, szp, t));
 }
 
+// Unix sockets have a small send buffer by default (about 200 KB on
+// Linux), so a stream of large messages keeps it full, costing thread
+// handoffs per message.  Loopback TCP grows to 4 MB; give IPC the same.
+// (The kernel caps it at net.core.wmem_max.)  0 keeps the default.
+#ifndef NNG_IPC_SNDBUF
+#define NNG_IPC_SNDBUF (4 * 1024 * 1024)
+#endif
+
 void
 nni_posix_ipc_start(nni_ipc_conn *c)
 {
+#if NNG_IPC_SNDBUF > 0
+	int sz = NNG_IPC_SNDBUF;
+	(void) setsockopt(
+	    nni_posix_pfd_fd(c->pfd), SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+#endif
 	nni_posix_pfd_set_cb(c->pfd, ipc_cb, c);
 }
 
