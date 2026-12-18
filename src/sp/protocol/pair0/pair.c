@@ -395,6 +395,28 @@ pair0_sock_send(void *arg, nni_aio *aio)
 	nni_mtx_unlock(&s->mtx);
 }
 
+// Ask the pipe for the next message after the previous one was taken.
+// If the transport already has it, keep it ready (rd_ready) at once,
+// avoiding an asynchronous completion.  Called with the lock held.
+static void
+pair0_pipe_recv_next(pair0_sock *s, pair0_pipe *p)
+{
+	nni_msg *m;
+
+	while (nni_pipe_try_recv(p->pipe, &m) == 0) {
+		if (!nni_lmq_full(&s->rmq)) {
+			nni_lmq_put(&s->rmq, m);
+			nni_pollable_raise(&s->readable);
+			continue;
+		}
+		nni_aio_set_msg(&p->aio_recv, m);
+		s->rd_ready = true;
+		nni_pollable_raise(&s->readable);
+		return;
+	}
+	nni_pipe_recv(p->pipe, &p->aio_recv);
+}
+
 static void
 pair0_sock_recv(void *arg, nni_aio *aio)
 {
@@ -420,9 +442,9 @@ pair0_sock_recv(void *arg, nni_aio *aio)
 			m           = nni_aio_get_msg(&p->aio_recv);
 			nni_aio_set_msg(&p->aio_recv, NULL);
 			nni_lmq_put(&s->rmq, m);
-			nni_pipe_recv(p->pipe, &p->aio_recv);
+			pair0_pipe_recv_next(s, p);
 		}
-		if (nni_lmq_empty(&s->rmq)) {
+		if (nni_lmq_empty(&s->rmq) && !s->rd_ready) {
 			nni_pollable_clear(&s->readable);
 		}
 		nni_mtx_unlock(&s->mtx);
@@ -436,8 +458,10 @@ pair0_sock_recv(void *arg, nni_aio *aio)
 		nni_aio_set_msg(&p->aio_recv, NULL);
 		nni_aio_set_msg(aio, m);
 		nni_aio_finish(aio, 0, nni_msg_len(m));
-		nni_pipe_recv(p->pipe, &p->aio_recv);
-		nni_pollable_clear(&s->readable);
+		pair0_pipe_recv_next(s, p);
+		if (!s->rd_ready) {
+			nni_pollable_clear(&s->readable);
+		}
 		nni_mtx_unlock(&s->mtx);
 		return;
 	}
