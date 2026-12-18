@@ -32,6 +32,10 @@ typedef int (*nni_ws_listen_hook)(void *, nng_http_req *, nng_http_res *);
 #define WS_DEF_MAXRXFRAME (1U << 20) // 1MB Frame size (recv)
 #define WS_DEF_MAXTXFRAME (1U << 16) // 64KB Frame size (send)
 
+#ifndef NNG_WS_RXBUF_SIZE
+#define NNG_WS_RXBUF_SIZE 16384
+#endif
+
 #ifndef WS_DEF_MAXFRAMES
 #define WS_DEF_MAXFRAMES (1 << 12) // 4K frames in a single message
 #endif
@@ -86,6 +90,15 @@ struct nni_ws {
 	size_t           recvmax; // largest message size
 	nni_ws_listener *listener;
 	nni_ws_dialer   *dialer;
+	nng_stream      *sock;    // the connection, used directly once ready
+	size_t           rx_get;  // first unparsed byte in rxbuf
+	size_t           rx_put;  // end of valid data in rxbuf
+	size_t           rxgot;   // payload of rxframe received so far
+	nni_msg         *rxready; // complete message waiting for a reader
+	nni_msg         *rxmsg;   // message rxframe is being read into
+	bool             rxbusy;  // rxaio has a read outstanding
+	bool             delivering; // synchronous delivery loop active
+	uint8_t          rxbuf[NNG_WS_RXBUF_SIZE];
 };
 
 struct nni_ws_listener {
@@ -622,7 +635,7 @@ ws_start_write(nni_ws *ws)
 		iov[1].iov_buf = frame->buf;
 	}
 	nni_aio_set_iov(ws->txaio, niov, iov);
-	nni_http_write_full(ws->http, ws->txaio);
+	nng_stream_send(ws->sock, ws->txaio);
 }
 
 static void
@@ -650,6 +663,14 @@ ws_write_cb(void *arg)
 	if ((frame = ws->txframe) == NULL) {
 		nni_mtx_unlock(&ws->mtx);
 		return;
+	}
+	if (nni_aio_result(ws->txaio) == 0) {
+		nni_aio_iov_advance(ws->txaio, nni_aio_count(ws->txaio));
+		if (nni_aio_iov_count(ws->txaio) > 0) {
+			nng_stream_send(ws->sock, ws->txaio); // the rest of it
+			nni_mtx_unlock(&ws->mtx);
+			return;
+		}
 	}
 	ws->txframe = NULL;
 
@@ -815,45 +836,6 @@ ws_send_control(nni_ws *ws, uint8_t op, uint8_t *buf, size_t len)
 }
 
 static void
-ws_start_read(nni_ws *ws)
-{
-	ws_frame *frame;
-	nni_aio  *aio;
-	nni_iov   iov;
-
-	if ((ws->rxframe != NULL) || ws->closed) {
-		return; // already reading or closed
-	}
-
-	// If nobody is waiting for recv, and we already have a data
-	// frame, stop reading.  This keeps us from buffering infinitely.
-	if (nni_list_empty(&ws->recvq) && !nni_list_empty(&ws->rxq)) {
-		return;
-	}
-
-	if ((frame = NNI_ALLOC_STRUCT(frame)) == NULL) {
-		if ((aio = nni_list_first(&ws->recvq)) != NULL) {
-			nni_aio_list_remove(aio);
-			nni_aio_finish_error(aio, NNG_ENOMEM);
-		}
-		ws_close(ws, WS_CLOSE_INTERNAL);
-		return;
-	}
-
-	// Note that the frame is *not* associated with the message
-	// as yet, because we don't know if that's right until we receive it.
-	frame->hlen = 0;
-	frame->len  = 0;
-	ws->rxframe = frame;
-
-	aio         = ws->rxaio;
-	iov.iov_len = 2; // We want the first two bytes.
-	iov.iov_buf = frame->head;
-	nni_aio_set_iov(aio, 1, &iov);
-	nni_http_read_full(ws->http, aio);
-}
-
-static void
 ws_read_finish_str(nni_ws *ws)
 {
 	for (;;) {
@@ -917,33 +899,26 @@ ws_read_finish_str(nni_ws *ws)
 static void
 ws_read_finish_msg(nni_ws *ws)
 {
-	nni_aio  *aio;
 	size_t    len;
 	ws_frame *frame;
 	nni_msg  *msg;
-	int       rv;
 	uint8_t  *body;
 
-	// If we have no data, no waiter, or have not received the complete
-	// message yet, then there is nothing to do.
-	if (ws->inmsg || nni_list_empty(&ws->rxq) ||
-	    ((aio = nni_list_first(&ws->recvq)) == NULL)) {
+	// If we have no data, or have not received the complete message
+	// yet, then there is nothing to do.
+	if (ws->inmsg || nni_list_empty(&ws->rxq) || (ws->rxready != NULL)) {
 		return;
 	}
 
-	// At this point, we have both a complete message in the queue (and
-	// there should not be any frames other than the for the message),
-	// and a waiting reader.
+	// At this point, we have a complete message in the queue (and
+	// there should not be any frames other than the for the message).
 	len = 0;
 	NNI_LIST_FOREACH (&ws->rxq, frame) {
 		len += frame->len;
 	}
 
-	nni_aio_list_remove(aio);
-
-	if ((rv = nni_msg_alloc(&msg, len)) != 0) {
-		nni_aio_finish_error(aio, rv);
-		ws_close_error(ws, WS_CLOSE_INTERNAL);
+	if (nni_msg_alloc(&msg, len) != 0) {
+		ws_close(ws, WS_CLOSE_INTERNAL);
 		return;
 	}
 	body = nni_msg_body(msg);
@@ -953,10 +928,7 @@ ws_read_finish_msg(nni_ws *ws)
 		body += frame->len;
 		ws_frame_fini(frame);
 	}
-
-	nni_aio_set_msg(aio, msg);
-	nni_aio_bump_count(aio, nni_msg_len(msg));
-	nni_aio_finish(aio, 0, nni_msg_len(msg));
+	ws->rxready = msg; // see ws_rx_run
 }
 
 static void
@@ -1061,19 +1033,258 @@ ws_read_frame_cb(nni_ws *ws, ws_frame *frame)
 	ws_read_finish(ws);
 }
 
+enum { WS_RX_NEED, WS_RX_PROGRESS, WS_RX_STOP };
+
+// Hand a complete, unmasked frame to ws_read_frame_cb.
+static int
+ws_rx_frame(nni_ws *ws, ws_frame *frame)
+{
+	ws->rxframe = frame;
+	ws_read_frame_cb(ws, frame);
+	if (ws->rxframe != NULL) { // not taken: closing
+		ws_frame_fini(ws->rxframe);
+		ws->rxframe = NULL;
+		return (WS_RX_STOP);
+	}
+	return (WS_RX_PROGRESS);
+}
+
+// Handle the next frame from the receive buffer, if it is complete.  A
+// message that is a single frame (the usual case) goes straight into
+// rxready.  The rest of a large frame is read directly into place: the
+// message, if it is one (rxmsg), else a frame (rxframe).
+static int
+ws_rx_parse(nni_ws *ws)
+{
+	ws_frame *frame;
+	uint8_t  *p     = ws->rxbuf + ws->rx_get;
+	size_t    avail = ws->rx_put - ws->rx_get;
+	size_t    hlen  = 2;
+	uint64_t  len;
+	uint8_t   op;
+	uint8_t   mask[4];
+	bool      final;
+	bool      masked;
+	bool      single;
+	bool      bad;
+
+	if ((frame = ws->rxframe) != NULL) {
+		if (ws->rxgot < frame->len) {
+			return (WS_RX_NEED);
+		}
+		ws_unmask_frame(frame);
+		if (ws->rxmsg == NULL) {
+			return (ws_rx_frame(ws, frame));
+		}
+		ws->rxready = ws->rxmsg;
+		ws->rxmsg   = NULL;
+		ws->rxframe = NULL;
+		ws_frame_fini(frame); // its buf is the message's
+		return (WS_RX_PROGRESS);
+	}
+	if (avail < 2) {
+		return (WS_RX_NEED);
+	}
+	masked = (p[1] & 0x80u) != 0;
+	hlen += masked ? 4 : 0;
+	hlen += ((p[1] & 0x7Fu) == 127) ? 8 : ((p[1] & 0x7Fu) == 126) ? 2 : 0;
+	if (avail < hlen) {
+		return (WS_RX_NEED);
+	}
+	op    = p[0] & 0x7fu;
+	final = (p[0] & 0x80u) != 0;
+	bad   = (masked != ws->server); // clients mask, servers do not
+	if ((len = p[1] & 0x7Fu) == 127) {
+		NNI_GET64(p + 2, len);
+		bad = bad || (len < 65536);
+	} else if (len == 126) {
+		NNI_GET16(p + 2, len);
+		bad = bad || (len < 126);
+	}
+	if (bad) {
+		ws_close(ws, WS_CLOSE_PROTOCOL_ERR);
+		return (WS_RX_STOP);
+	}
+	// For message mode, also check that the overall length of the
+	// message has not exceeded our recvmax.
+	if (((len > ws->maxframe) && (ws->maxframe > 0)) ||
+	    ((!ws->isstream) && (ws->recvmax > 0) &&
+	        (ws->rxq_size + len > ws->recvmax))) {
+		ws_close(ws, WS_CLOSE_TOO_BIG);
+		return (WS_RX_STOP);
+	}
+	if (masked) {
+		memcpy(mask, p + hlen - 4, 4);
+	}
+	single = (!ws->isstream) && (!ws->inmsg) && final &&
+	    ((op == WS_BINARY) || ((op == WS_TEXT) && ws->recv_text));
+	if ((avail - hlen < len) && (hlen + len <= sizeof(ws->rxbuf))) {
+		return (WS_RX_NEED); // it will fit in the buffer
+	}
+	if ((avail - hlen >= len) && single) {
+		nni_msg *msg;
+		if (nni_msg_alloc(&msg, (size_t) len) != 0) {
+			ws_close(ws, WS_CLOSE_INTERNAL);
+			return (WS_RX_STOP);
+		}
+		memcpy(nni_msg_body(msg), p + hlen, (size_t) len);
+		if (masked) {
+			ws_mask_bytes(nni_msg_body(msg), (size_t) len, mask);
+		}
+		ws->rx_get += hlen + (size_t) len;
+		ws->rxready = msg;
+		return (WS_RX_PROGRESS);
+	}
+
+	// A frame (of a message) that is not simply buffered.
+	if ((frame = NNI_ALLOC_STRUCT(frame)) == NULL) {
+		ws_close(ws, WS_CLOSE_INTERNAL);
+		return (WS_RX_STOP);
+	}
+	frame->len    = (size_t) len;
+	frame->op     = op;
+	frame->final  = final;
+	frame->masked = masked;
+	if (masked) {
+		frame->hlen = 6; // for ws_unmask_frame
+		memcpy(frame->mask, mask, 4);
+	}
+	if (len < sizeof(frame->sdata)) {
+		frame->buf = frame->sdata;
+	} else if (single && (avail - hlen < len)) {
+		if (nni_msg_alloc(&ws->rxmsg, (size_t) len) != 0) {
+			frame->buf = NULL;
+		} else {
+			frame->buf = nni_msg_body(ws->rxmsg);
+		}
+	} else if ((frame->adata = nni_alloc((size_t) len)) != NULL) {
+		frame->asize = (size_t) len;
+		frame->buf   = frame->adata;
+	}
+	if (frame->buf == NULL) {
+		ws_frame_fini(frame);
+		ws_close(ws, WS_CLOSE_INTERNAL);
+		return (WS_RX_STOP);
+	}
+	ws->rxgot = (avail - hlen < len) ? avail - hlen : (size_t) len;
+	memcpy(frame->buf, p + hlen, ws->rxgot);
+	ws->rx_get += hlen + ws->rxgot;
+	ws->rxframe = frame;
+	return (ws_rx_parse(ws)); // completes it, if it is all here
+}
+
+// Read more, after ws_rx_parse found no complete frame: the rest of a
+// large frame goes straight into place, else data goes into the buffer.
+// With try, read what is available now, returning true if anything was
+// read; else start an asynchronous read.
+static bool
+ws_rx_read(nni_ws *ws, bool try)
+{
+	nni_iov iov;
+	size_t  n;
+
+	if (ws->rxframe != NULL) {
+		iov.iov_buf = ws->rxframe->buf + ws->rxgot;
+		iov.iov_len = ws->rxframe->len - ws->rxgot;
+	} else {
+		ws->rx_put -= ws->rx_get;
+		memmove(ws->rxbuf, ws->rxbuf + ws->rx_get, ws->rx_put);
+		ws->rx_get  = 0;
+		iov.iov_buf = ws->rxbuf + ws->rx_put;
+		iov.iov_len = sizeof(ws->rxbuf) - ws->rx_put;
+	}
+	if (!try) {
+		ws->rxbusy = true;
+		nni_aio_set_iov(ws->rxaio, 1, &iov);
+		nng_stream_recv(ws->sock, ws->rxaio);
+		return (false);
+	}
+	if ((nni_stream_try_recv(ws->sock, &iov, 1, &n) != 0) || (n == 0)) {
+		return (false);
+	}
+	if (ws->rxframe != NULL) {
+		ws->rxgot += n;
+	} else {
+		ws->rx_put += n;
+	}
+	return (true);
+}
+
+// Serve waiting receivers from the buffer, reading more as needed.  At
+// most one message is read ahead while nobody waits (so that a closing
+// peer is noticed).  From the read callback (sync), receivers are
+// completed synchronously; the protocol's callback normally posts the
+// next receive, which is just queued (delivering is set) and served by
+// this loop; and data already available is read right here.  Otherwise
+// the caller may hold its own locks, so completions are asynchronous.
+// Called with the lock held, and not while a read is outstanding or the
+// loop runs.
+static void
+ws_rx_run(nni_ws *ws, bool sync)
+{
+	nni_aio *aio;
+	nni_msg *msg;
+	size_t   len;
+	int      reads = 0;
+
+	for (;;) {
+		if (ws->closed) {
+			while ((aio = nni_list_first(&ws->recvq)) != NULL) {
+				nni_aio_list_remove(aio);
+				nni_aio_finish_error(aio, NNG_ECLOSED);
+			}
+			nni_msg_free(ws->rxready);
+			ws->rxready = NULL;
+			// Keep looking for the peer's reply to our close.
+			if (ws->peer_closed || !ws->wclose) {
+				return;
+			}
+		} else if ((ws->rxready != NULL) ||
+		    (ws->isstream && !nni_list_empty(&ws->rxq))) {
+			if ((aio = nni_list_first(&ws->recvq)) == NULL) {
+				return;
+			}
+			if (ws->isstream) {
+				ws_read_finish_str(ws);
+				continue;
+			}
+			msg         = ws->rxready;
+			ws->rxready = NULL;
+			len         = nni_msg_len(msg);
+			nni_aio_list_remove(aio);
+			nni_aio_set_msg(aio, msg);
+			if (!sync) {
+				nni_aio_finish(aio, 0, len);
+				continue;
+			}
+			ws->delivering = true;
+			nni_mtx_unlock(&ws->mtx);
+			nni_aio_finish_sync(aio, 0, len);
+			nni_mtx_lock(&ws->mtx);
+			ws->delivering = false;
+			continue;
+		}
+		switch (ws_rx_parse(ws)) {
+		case WS_RX_PROGRESS:
+			continue;
+		case WS_RX_STOP:
+			return; // ws_close failed the receivers
+		}
+		if ((!sync) || (reads++ >= 64) || !ws_rx_read(ws, true)) {
+			ws_rx_read(ws, false);
+			return;
+		}
+	}
+}
+
 static void
 ws_read_cb(void *arg)
 {
-	nni_ws   *ws  = arg;
-	nni_aio  *aio = ws->rxaio;
-	ws_frame *frame;
+	nni_ws  *ws  = arg;
+	nni_aio *aio = ws->rxaio;
 
 	nni_mtx_lock(&ws->mtx);
-	if ((frame = ws->rxframe) == NULL) {
-		nni_mtx_unlock(&ws->mtx); // canceled during close
-		return;
-	}
-
+	ws->rxbusy = false;
 	if (nni_aio_result(aio) != 0) {
 		// on a read error, we assume the connection was
 		// abruptly closed, and we don't try to shut down nicely
@@ -1082,129 +1293,12 @@ ws_read_cb(void *arg)
 		nni_mtx_unlock(&ws->mtx);
 		return;
 	}
-
-	if (frame->hlen == 0) {
-		frame->hlen   = 2;
-		frame->op     = frame->head[0] & 0x7fu;
-		frame->final  = (frame->head[0] & 0x80u) ? 1 : 0;
-		frame->masked = (frame->head[1] & 0x80u) ? 1 : 0;
-		if (frame->masked) {
-			frame->hlen += 4;
-		}
-		if ((frame->head[1] & 0x7Fu) == 127) {
-			frame->hlen += 8;
-		} else if ((frame->head[1] & 0x7Fu) == 126) {
-			frame->hlen += 2;
-		}
-
-		// If we didn't read the full header yet, then read
-		// the rest of it.
-		if (frame->hlen != 2) {
-			nni_iov iov;
-			iov.iov_buf = frame->head + 2;
-			iov.iov_len = frame->hlen - 2;
-			nni_aio_set_iov(aio, 1, &iov);
-			nni_http_read_full(ws->http, aio);
-			nni_mtx_unlock(&ws->mtx);
-			return;
-		}
+	if (ws->rxframe != NULL) {
+		ws->rxgot += nni_aio_count(aio);
+	} else {
+		ws->rx_put += nni_aio_count(aio);
 	}
-
-	// If we are returning from a read of additional data, then
-	// the buf will be set.  Otherwise, we need to determine
-	// how much data to read.  As our headers are complete, we take
-	// this time to do some protocol checks -- no point in waiting
-	// to read data.  (Frame size check needs to be done first
-	// anyway to prevent DoS.)
-
-	if (frame->buf == NULL) {
-
-		// Determine expected frame size.
-		switch ((frame->len = (frame->head[1] & 0x7Fu))) {
-		case 127:
-			NNI_GET64(frame->head + 2, frame->len);
-			if (frame->len < 65536) {
-				ws_close(ws, WS_CLOSE_PROTOCOL_ERR);
-				nni_mtx_unlock(&ws->mtx);
-				return;
-			}
-			break;
-		case 126:
-			NNI_GET16(frame->head + 2, frame->len);
-			if (frame->len < 126) {
-				ws_close(ws, WS_CLOSE_PROTOCOL_ERR);
-				nni_mtx_unlock(&ws->mtx);
-				return;
-			}
-
-			break;
-		}
-
-		if ((frame->len > ws->maxframe) && (ws->maxframe > 0)) {
-			ws_close(ws, WS_CLOSE_TOO_BIG);
-			nni_mtx_unlock(&ws->mtx);
-			return;
-		}
-		// For message mode, also check to make sure that the overall
-		// length of the message has not exceeded our recvmax.
-		// (Protect against an infinite stream of small messages!)
-		if ((!ws->isstream) && (ws->recvmax > 0)) {
-			if (ws->rxq_size + frame->len > ws->recvmax)  {
-				ws_close(ws, WS_CLOSE_TOO_BIG);
-				nni_mtx_unlock(&ws->mtx);
-				return;
-			}
-		}
-
-		// Check for masking.  (We don't actually unmask
-		// here, because we don't have data yet.)
-		if (frame->masked) {
-			memcpy(frame->mask, frame->head + frame->hlen - 4, 4);
-			if (!ws->server) {
-				ws_close(ws, WS_CLOSE_PROTOCOL_ERR);
-				nni_mtx_unlock(&ws->mtx);
-				return;
-			}
-		} else if (ws->server) {
-			ws_close(ws, WS_CLOSE_PROTOCOL_ERR);
-			nni_mtx_unlock(&ws->mtx);
-			return;
-		}
-
-		// If we expected data, then ask for it.
-		if (frame->len != 0) {
-
-			nni_iov iov;
-
-			// Short frames can avoid an alloc
-			if (frame->len < 126) {
-				frame->buf   = frame->sdata;
-				frame->asize = 0;
-			} else {
-				frame->adata = nni_alloc(frame->len);
-				if (frame->adata == NULL) {
-					ws_close(ws, WS_CLOSE_INTERNAL);
-					nni_mtx_unlock(&ws->mtx);
-					return;
-				}
-				frame->asize = frame->len;
-				frame->buf   = frame->adata;
-			}
-
-			iov.iov_buf = frame->buf;
-			iov.iov_len = frame->len;
-			nni_aio_set_iov(aio, 1, &iov);
-			nni_http_read_full(ws->http, aio);
-			nni_mtx_unlock(&ws->mtx);
-			return;
-		}
-	}
-
-	// At this point, we have a complete frame.
-	ws_unmask_frame(frame); // idempotent
-
-	ws_read_frame_cb(ws, frame);
-	ws_start_read(ws);
+	ws_rx_run(ws, true);
 	nni_mtx_unlock(&ws->mtx);
 }
 
@@ -1274,6 +1368,8 @@ ws_fini(void *arg)
 	if (ws->rxframe != NULL) {
 		ws_frame_fini(ws->rxframe);
 	}
+	nni_msg_free(ws->rxmsg);
+	nni_msg_free(ws->rxready);
 	if (ws->txframe != NULL) {
 		ws_frame_fini(ws->txframe);
 	}
@@ -1330,7 +1426,9 @@ ws_http_cb_listener(nni_ws *ws, nni_aio *aio)
 		ws_reap(ws);
 		return;
 	}
-	ws->ready = true;
+	ws->rx_put = sizeof(ws->rxbuf);
+	ws->sock   = nni_http_conn_stream(ws->http, ws->rxbuf, &ws->rx_put);
+	ws->ready  = true;
 	if ((aio = nni_list_first(&l->aios)) != NULL) {
 		nni_list_remove(&l->aios, aio);
 		nni_aio_set_output(aio, 0, ws);
@@ -1436,6 +1534,8 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 
 	// At this point, we are in business!
 	nni_list_remove(&d->wspend, ws);
+	ws->rx_put  = sizeof(ws->rxbuf);
+	ws->sock    = nni_http_conn_stream(ws->http, ws->rxbuf, &ws->rx_put);
 	ws->ready   = true;
 	ws->useraio = NULL;
 	ws->dialer  = NULL;
@@ -2828,10 +2928,9 @@ ws_str_recv(void *arg, nng_aio *aio)
 		return;
 	}
 	nni_list_append(&ws->recvq, aio);
-	if (nni_list_first(&ws->recvq) == aio) {
-		ws_read_finish(ws);
+	if ((!ws->rxbusy) && (!ws->delivering)) {
+		ws_rx_run(ws, false);
 	}
-	ws_start_read(ws);
 
 	nni_mtx_unlock(&ws->mtx);
 }

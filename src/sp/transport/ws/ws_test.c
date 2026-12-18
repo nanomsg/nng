@@ -170,11 +170,27 @@ test_ws_recv_max(void)
 	NUTS_CLOSE(s1);
 }
 
+static void
+test_ws_rx_sizes(void)
+{
+	// Many small messages per read, sizes around the receive buffer
+	// size (16K), and messages larger than it.
+	static const size_t sizes[] = { 0, 1, 7, 8, 9, 100, 3, 200, 16375,
+		16376, 16377, 16383, 16384, 16385, 60000, 65536, 70000, 5,
+		1024 * 1024 };
+	char               *addr;
+
+	NUTS_ADDR(addr, "ws");
+	NUTS_PASS(nuts_check_sizes(
+	    addr, sizes, sizeof(sizes) / sizeof(sizes[0]), 300));
+}
+
 TEST_LIST = {
 	{ "ws url path filters", test_ws_url_path_filters },
 	{ "ws wild card port", test_wild_card_port },
 	{ "ws wild card host", test_wild_card_host },
 	{ "ws empty host", test_empty_host },
 	{ "ws recv max", test_ws_recv_max },
+	{ "ws rx sizes", test_ws_rx_sizes },
 	{ NULL, NULL },
 };
