@@ -90,6 +90,11 @@ extern int nuts_marry(nng_socket, nng_socket);
 // URL may be NULL if not needed.  If a port number is part of the URL
 // and is zero (i.e. if the URL contains :0) then listen is done first,
 // and the actual bound port will be used for the client.
+// nuts_check_sizes sends count messages, cycling through the sizes, from
+// one PAIR0 socket to another over addr, checking that all arrive intact
+// and in order.
+extern int nuts_check_sizes(const char *, const size_t *, int, int);
+
 extern int nuts_marry_ex(
     nng_socket, nng_socket, const char *, nng_pipe *, nng_pipe *);
 

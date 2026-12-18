@@ -9,6 +9,8 @@
 //
 
 #include "nng/nng.h"
+#include "nng/protocol/pair0/pair.h"
+#include "nng/supplemental/util/platform.h"
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -348,5 +350,91 @@ done:
 	if (note.mx != NULL) {
 		nng_mtx_free(note.mx);
 	}
+	return (rv);
+}
+
+typedef struct {
+	nng_socket    s;
+	const size_t *sizes;
+	int           nsizes;
+	int           count;
+	int           rv;
+} check_sizes_arg;
+
+static uint8_t
+check_sizes_byte(int seq, size_t i)
+{
+	return ((uint8_t) (seq * 31 + i * 7));
+}
+
+static void
+check_sizes_sender(void *arg)
+{
+	check_sizes_arg *a = arg;
+	for (int i = 0; (i < a->count) && (a->rv == 0); i++) {
+		nng_msg *m;
+		size_t   sz = a->sizes[i % a->nsizes];
+		if ((a->rv = nng_msg_alloc(&m, sz)) == 0) {
+			for (size_t j = 0; j < sz; j++) {
+				((uint8_t *) nng_msg_body(m))[j] =
+				    check_sizes_byte(i, j);
+			}
+			if ((a->rv = nng_sendmsg(a->s, m, 0)) != 0) {
+				nng_msg_free(m);
+			}
+		}
+	}
+}
+
+int
+nuts_check_sizes(const char *addr, const size_t *sizes, int nsizes, int count)
+{
+	nng_socket      s0;
+	nng_thread     *thr;
+	check_sizes_arg a;
+	int             rv;
+
+	if (((rv = nng_pair0_open(&s0)) != 0) ||
+	    ((rv = nng_pair0_open(&a.s)) != 0)) {
+		return (rv);
+	}
+	a.sizes  = sizes;
+	a.nsizes = nsizes;
+	a.count  = count;
+	a.rv     = 0;
+	if (((rv = nng_socket_set_size(s0, NNG_OPT_RECVMAXSZ, 0)) != 0) ||
+	    ((rv = nng_socket_set_ms(s0, NNG_OPT_RECVTIMEO, 5000)) != 0) ||
+	    ((rv = nng_socket_set_ms(a.s, NNG_OPT_SENDTIMEO, 5000)) != 0) ||
+	    ((rv = nng_listen(s0, addr, NULL, 0)) != 0) ||
+	    ((rv = nng_dial(a.s, addr, NULL, 0)) != 0) ||
+	    ((rv = nng_thread_create(&thr, check_sizes_sender, &a)) != 0)) {
+		goto done;
+	}
+	nng_msleep(200); // let the sender fill the connection (partial writes)
+	for (int i = 0; (i < count) && (rv == 0); i++) {
+		nng_msg *m;
+		size_t   sz = sizes[i % nsizes];
+		if ((rv = nng_recvmsg(s0, &m, 0)) != 0) {
+			break;
+		}
+		if (nng_msg_len(m) != sz) {
+			rv = NNG_EINTERNAL;
+		}
+		for (size_t j = 0; (j < sz) && (rv == 0); j++) {
+			if (((uint8_t *) nng_msg_body(m))[j] !=
+			    check_sizes_byte(i, j)) {
+				rv = NNG_EINTERNAL;
+			}
+		}
+		nng_msg_free(m);
+	}
+	nng_close(s0); // unblocks the sender, if need be
+	nng_thread_destroy(thr);
+	if (rv == 0) {
+		rv = a.rv;
+	}
+done:
+	nng_close(s0);
+	nng_close(a.s);
 	return (rv);
 }
