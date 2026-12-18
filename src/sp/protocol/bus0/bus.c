@@ -43,6 +43,7 @@ struct bus0_sock {
 	nni_pollable can_recv;
 	nni_lmq      recv_msgs;
 	nni_list     recv_wait;
+	nni_list     recv_paused; // pipes holding a message, not reading
 	int          send_buf;
 	bool         raw;
 };
@@ -53,6 +54,8 @@ struct bus0_pipe {
 	bus0_sock    *bus;
 	nni_lmq       send_queue;
 	nni_list_node node;
+	nni_list_node pause_node;
+	nni_msg      *pending; // received, waiting for room in recv_msgs
 	bool          busy;
 	nni_aio       aio_recv;
 	nni_aio       aio_send;
@@ -79,6 +82,7 @@ bus0_sock_init(void *arg, nni_sock *ns)
 	NNI_LIST_INIT(&s->pipes, bus0_pipe, node);
 	nni_mtx_init(&s->mtx);
 	nni_aio_list_init(&s->recv_wait);
+	NNI_LIST_INIT(&s->recv_paused, bus0_pipe, pause_node);
 	nni_pollable_init(&s->can_send);
 	nni_pollable_init(&s->can_recv);
 	nni_lmq_init(&s->recv_msgs, 16);
@@ -133,6 +137,7 @@ bus0_pipe_fini(void *arg)
 	nni_aio_fini(&p->aio_send);
 	nni_aio_fini(&p->aio_recv);
 	nni_lmq_fini(&p->send_queue);
+	nni_msg_free(p->pending);
 }
 
 static int
@@ -143,6 +148,8 @@ bus0_pipe_init(void *arg, nni_pipe *np, void *s)
 	p->pipe = np;
 	p->bus  = s;
 	NNI_LIST_NODE_INIT(&p->node);
+	NNI_LIST_NODE_INIT(&p->pause_node);
+	p->pending = NULL;
 	nni_aio_init(&p->aio_send, bus0_pipe_send_cb, p);
 	nni_aio_init(&p->aio_recv, bus0_pipe_recv_cb, p);
 	nni_lmq_init(&p->send_queue, p->bus->send_buf);
@@ -186,6 +193,11 @@ bus0_pipe_close(void *arg)
 	if (nni_list_active(&s->pipes, p)) {
 		nni_list_remove(&s->pipes, p);
 	}
+	if (nni_list_active(&s->recv_paused, p)) {
+		nni_list_remove(&s->recv_paused, p);
+	}
+	nni_msg_free(p->pending);
+	p->pending = NULL;
 	nni_mtx_unlock(&s->mtx);
 }
 
@@ -242,6 +254,12 @@ bus0_pipe_recv_cb(void *arg)
 	nni_msg_set_pipe(msg, nni_pipe_id(p->pipe));
 
 	nni_mtx_lock(&s->mtx);
+	if (!nni_list_active(&s->pipes, p)) {
+		// Pipe closed meanwhile.
+		nni_mtx_unlock(&s->mtx);
+		nni_msg_free(msg);
+		return;
+	}
 	if (s->raw) {
 		nni_msg_header_append_u32(msg, nni_pipe_id(p->pipe));
 	}
@@ -253,8 +271,12 @@ bus0_pipe_recv_cb(void *arg)
 	} else if (nni_lmq_put(&s->recv_msgs, msg) == 0) {
 		nni_pollable_raise(&s->can_recv);
 	} else {
-		// dropped message due to no room
-		nni_msg_free(msg);
+		// No room: rather than dropping it, hold the message and
+		// stop reading this pipe until there is room (backpressure).
+		p->pending = msg;
+		nni_list_append(&s->recv_paused, p);
+		nni_mtx_unlock(&s->mtx);
+		return;
 	}
 	nni_mtx_unlock(&s->mtx);
 
@@ -343,6 +365,7 @@ static void
 bus0_sock_recv(void *arg, nni_aio *aio)
 {
 	bus0_sock *s = arg;
+	bus0_pipe *p;
 	nni_msg   *msg;
 
 	if (nni_aio_begin(aio) != 0) {
@@ -364,6 +387,13 @@ again:
 	}
 
 	(void) nni_lmq_get(&s->recv_msgs, &msg);
+	if ((p = nni_list_first(&s->recv_paused)) != NULL) {
+		// There is room now for the message of a paused pipe.
+		nni_list_remove(&s->recv_paused, p);
+		nni_lmq_put(&s->recv_msgs, p->pending);
+		p->pending = NULL;
+		bus0_pipe_recv(p);
+	}
 
 	if (nni_lmq_empty(&s->recv_msgs)) {
 		nni_pollable_clear(&s->can_recv);

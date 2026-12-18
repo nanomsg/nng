@@ -402,6 +402,50 @@ test_bug1247(void)
 	NUTS_CLOSE(bus1);
 }
 
+// When the receive queue is full, messages wait in the transport (here
+// the kernel's TCP buffers) rather than being dropped, and are
+// delivered once the application reads again.
+static void
+test_bus_recv_backpressure(void)
+{
+	nng_socket s1, s2;
+	char      *addr;
+	nng_msg   *m;
+	const int  n = 200;
+
+	NUTS_ADDR(addr, "tcp");
+	NUTS_PASS(nng_bus0_open(&s1));
+	NUTS_PASS(nng_bus0_open(&s2));
+	NUTS_PASS(nng_socket_set_int(s1, NNG_OPT_RECVBUF, 1));
+	NUTS_PASS(nng_socket_set_int(s2, NNG_OPT_SENDBUF, 1));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_MARRY_EX(s1, s2, addr, NULL, NULL);
+
+	// Send more than the queues hold, with a pause after each message so
+	// that the sender's own (lossy) queue never fills: each is written to
+	// TCP before the next.  The receiver does not read meanwhile.
+	for (int i = 0; i < n; i++) {
+		NUTS_PASS(nng_msg_alloc(&m, 0));
+		NUTS_PASS(nng_msg_append_u32(m, (uint32_t) i));
+		NUTS_PASS(nng_sendmsg(s2, m, 0));
+		if ((i % 10) == 9) {
+			NUTS_SLEEP(1);
+		}
+	}
+	NUTS_SLEEP(100);
+
+	for (int i = 0; i < n; i++) {
+		uint32_t v;
+		NUTS_PASS(nng_recvmsg(s1, &m, 0));
+		NUTS_PASS(nng_msg_trim_u32(m, &v));
+		NUTS_TRUE(v == (uint32_t) i);
+		nng_msg_free(m);
+	}
+	NUTS_FAIL(nng_recvmsg(s1, &m, 0), NNG_ETIMEDOUT);
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s2);
+}
+
 TEST_LIST = {
 	{ "bus identity", test_bus_identity },
 	{ "bus star", test_bus_star },
@@ -418,6 +462,7 @@ TEST_LIST = {
 	{ "bus recv buf option", test_bus_recv_buf_option },
 	{ "bus send buf option", test_bus_send_buf_option },
 	{ "bus cooked", test_bus_cooked },
+	{ "bus recv backpressure", test_bus_recv_backpressure },
 	{ "bug1247", test_bug1247 },
 	{ NULL, NULL },
 };
