@@ -2732,6 +2732,10 @@ ws_str_send(void *arg, nni_aio *aio)
 	ws_frame *frame;
 
 	if (nni_aio_begin(aio) != 0) {
+		if (!ws->isstream) { // like an SP transport
+			nni_msg_free(nni_aio_get_msg(aio));
+			nni_aio_set_msg(aio, NULL);
+		}
 		return;
 	}
 
