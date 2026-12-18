@@ -98,6 +98,9 @@ struct nni_ws {
 	nni_msg         *rxmsg;   // message rxframe is being read into
 	bool             rxbusy;  // rxaio has a read outstanding
 	bool             delivering; // synchronous delivery loop active
+	uint8_t          txhead[14]; // header for a direct send
+	uint8_t         *txbuf;      // masking buffer for direct sends
+	size_t           txbufsz;
 	uint8_t          rxbuf[NNG_WS_RXBUF_SIZE];
 };
 
@@ -1370,6 +1373,7 @@ ws_fini(void *arg)
 	}
 	nni_msg_free(ws->rxmsg);
 	nni_msg_free(ws->rxready);
+	nni_free(ws->txbuf, ws->txbufsz);
 	if (ws->txframe != NULL) {
 		ws_frame_fini(ws->txframe);
 	}
@@ -2843,6 +2847,140 @@ ws_str_close(void *arg)
 	ws_close_error(ws, WS_CLOSE_NORMAL_CLOSE);
 }
 
+// Send a message as a single frame right away, from the caller's thread,
+// if nothing else is being sent and the connection takes it now.  If
+// only part was written, the rest is queued as a frame of its own.
+// Returns 0 if the message was sent (the caller frees it).  Called with
+// the lock held.
+static int
+ws_try_send_locked(nni_ws *ws, nni_msg *msg)
+{
+	uint8_t  *h = ws->txhead;
+	uint8_t   mask[4];
+	nni_iov   iov[3];
+	unsigned  niov = 1;
+	size_t    hlen = 2;
+	size_t    mlen = nni_msg_header_len(msg) + nni_msg_len(msg);
+	size_t    sent;
+	uint32_t  r;
+	ws_frame *frame;
+
+	if (ws->closed || (!ws->ready) || (ws->txframe != NULL) ||
+	    (!nni_list_empty(&ws->txq)) || (ws->sock->s_try_send == NULL) ||
+	    ((ws->fragsize > 0) && (mlen > ws->fragsize))) {
+		return (NNG_EAGAIN);
+	}
+	h[0] = 0x80u | (ws->send_text ? WS_TEXT : WS_BINARY);
+	if (mlen < 126) {
+		h[1] = (uint8_t) mlen;
+	} else if (mlen < 65536) {
+		h[1] = 126;
+		NNI_PUT16(h + 2, mlen);
+		hlen += 2;
+	} else {
+		h[1] = 127;
+		NNI_PUT64(h + 2, (uint64_t) mlen);
+		hlen += 8;
+	}
+	if (ws->server) {
+		iov[niov].iov_buf   = nni_msg_header(msg);
+		iov[niov++].iov_len = nni_msg_header_len(msg);
+		iov[niov].iov_buf   = nni_msg_body(msg);
+		iov[niov++].iov_len = nni_msg_len(msg);
+	} else {
+		// Clients mask their frames, so the data is copied.
+		r = nni_random();
+		NNI_PUT32(mask, r);
+		h[1] |= 0x80u;
+		memcpy(h + hlen, mask, 4);
+		hlen += 4;
+		if (ws->txbufsz < mlen) {
+			nni_free(ws->txbuf, ws->txbufsz);
+			if ((ws->txbuf = nni_alloc(mlen)) == NULL) {
+				ws->txbufsz = 0;
+				return (NNG_EAGAIN);
+			}
+			ws->txbufsz = mlen;
+		}
+		memcpy(
+		    ws->txbuf, nni_msg_header(msg), nni_msg_header_len(msg));
+		memcpy(ws->txbuf + nni_msg_header_len(msg), nni_msg_body(msg),
+		    nni_msg_len(msg));
+		ws_mask_bytes(ws->txbuf, mlen, mask);
+		iov[niov].iov_buf   = ws->txbuf;
+		iov[niov++].iov_len = mlen;
+	}
+	iov[0].iov_buf = h;
+	iov[0].iov_len = hlen;
+	if ((nni_stream_try_send(ws->sock, iov, niov, &sent) != 0) ||
+	    (sent == 0)) {
+		return (NNG_EAGAIN); // the regular path reports any error
+	}
+	if (sent == hlen + mlen) {
+		return (0);
+	}
+	// Partial write: queue the rest, ahead of all else.
+	sent = hlen + mlen - sent;
+	if (((frame = NNI_ALLOC_STRUCT(frame)) == NULL) ||
+	    ((frame->adata = nni_alloc(sent)) == NULL)) {
+		// The stream is broken now; all we can do is close it.
+		NNI_FREE_STRUCT(frame);
+		ws->closed = true;
+		nni_http_conn_close(ws->http);
+		return (0);
+	}
+	frame->asize = frame->len = sent;
+	frame->buf                = frame->adata;
+	frame->op                 = WS_BINARY;
+	frame->final              = true;
+	for (unsigned i = niov; sent > 0; i--) {
+		size_t n =
+		    (iov[i - 1].iov_len < sent) ? iov[i - 1].iov_len : sent;
+		sent -= n;
+		memcpy(frame->buf + sent,
+		    (uint8_t *) iov[i - 1].iov_buf + iov[i - 1].iov_len - n,
+		    n);
+	}
+	nni_list_append(&ws->txq, frame);
+	ws_start_write(ws);
+	return (0);
+}
+
+int
+nni_ws_try_send(nng_stream *s, nni_msg *msg)
+{
+	nni_ws *ws = (void *) s;
+	int     rv;
+
+	nni_mtx_lock(&ws->mtx);
+	rv = ws->isstream ? NNG_EAGAIN : ws_try_send_locked(ws, msg);
+	nni_mtx_unlock(&ws->mtx);
+	if (rv == 0) {
+		nni_msg_free(msg);
+	}
+	return (rv);
+}
+
+int
+nni_ws_try_recv(nng_stream *s, nni_msg **msgp)
+{
+	nni_ws *ws = (void *) s;
+	int     rv = NNG_EAGAIN;
+
+	nni_mtx_lock(&ws->mtx);
+	if (!(ws->isstream || ws->closed || (!ws->ready) || ws->rxbusy ||
+	        ws->delivering || (!nni_list_empty(&ws->recvq)))) {
+		while ((ws->rxready == NULL) &&
+		    ((rv = ws_rx_parse(ws)) == WS_RX_PROGRESS ||
+		        ((rv == WS_RX_NEED) && ws_rx_read(ws, true)))) { }
+		*msgp       = ws->rxready;
+		ws->rxready = NULL;
+		rv          = (*msgp != NULL) ? 0 : NNG_EAGAIN;
+	}
+	nni_mtx_unlock(&ws->mtx);
+	return (rv);
+}
+
 static void
 ws_str_send(void *arg, nni_aio *aio)
 {
@@ -2866,6 +3004,15 @@ ws_str_send(void *arg, nni_aio *aio)
 			nni_aio_finish_error(aio, NNG_EINVAL);
 			return;
 		}
+		nni_mtx_lock(&ws->mtx);
+		if (ws_try_send_locked(ws, msg) == 0) {
+			nni_mtx_unlock(&ws->mtx);
+			nni_aio_set_msg(aio, NULL);
+			nni_aio_finish(aio, 0, nni_msg_len(msg));
+			nni_msg_free(msg);
+			return;
+		}
+		nni_mtx_unlock(&ws->mtx);
 		niov = 0;
 		if (nng_msg_header_len(msg) > 0) {
 			iov[niov].iov_len = nni_msg_header_len(msg);

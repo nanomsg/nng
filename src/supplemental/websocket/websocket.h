@@ -34,4 +34,8 @@ typedef struct nni_ws_dialer   nni_ws_dialer;
 extern int nni_ws_listener_alloc(nng_stream_listener **, const nni_url *);
 extern int nni_ws_dialer_alloc(nng_stream_dialer **, const nni_url *);
 
+// For message mode (the SP transport): like p_try_send and p_try_recv.
+extern int nni_ws_try_send(nng_stream *, nni_msg *);
+extern int nni_ws_try_recv(nng_stream *, nni_msg **);
+
 #endif // NNG_SUPPLEMENTAL_WEBSOCKET_WEBSOCKET_H
