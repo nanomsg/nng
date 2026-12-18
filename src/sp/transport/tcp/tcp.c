@@ -728,6 +728,27 @@ tcptran_pipe_recv_start(tcptran_pipe *p, bool sync)
 	}
 }
 
+// Take a message that has already arrived, without any aio.
+static int
+tcptran_pipe_try_recv(void *arg, nni_msg **msgp)
+{
+	tcptran_pipe *p   = arg;
+	nni_msg      *msg = NULL;
+
+	nni_mtx_lock(&p->mtx);
+	if (!p->closed && !p->rxbusy && !p->delivering &&
+	    nni_list_empty(&p->recvq)) {
+		while ((tcptran_pipe_rx_parse(p, &msg) == 0) &&
+		    (msg == NULL) && tcptran_pipe_rx_read(p, true)) { }
+	}
+	if (msg != NULL) {
+		nni_pipe_bump_rx(p->npipe, nni_msg_len(msg));
+	}
+	nni_mtx_unlock(&p->mtx);
+	*msgp = msg;
+	return (msg != NULL ? 0 : NNG_EAGAIN);
+}
+
 static void
 tcptran_pipe_recv(void *arg, nni_aio *aio)
 {
@@ -1277,6 +1298,7 @@ static nni_sp_pipe_ops tcptran_pipe_ops = {
 	.p_stop     = tcptran_pipe_stop,
 	.p_send     = tcptran_pipe_send,
 	.p_try_send = tcptran_pipe_try_send,
+	.p_try_recv = tcptran_pipe_try_recv,
 	.p_recv     = tcptran_pipe_recv,
 	.p_close    = tcptran_pipe_close,
 	.p_peer     = tcptran_pipe_peer,
