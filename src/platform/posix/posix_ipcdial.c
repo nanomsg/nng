@@ -146,16 +146,20 @@ nni_posix_ipc_dialer_cb(void *arg, unsigned ev)
 			// The first connect() returned EAGAIN, so the socket
 			// is not connected yet. Retry it now, unless the test
 			// hook asks us to keep the dial pending.
+#ifdef NNG_TEST_LIB
 			if (d->no_connect) {
 				nni_mtx_unlock(&d->mtx);
 				return;
 			}
+#endif
 			if (connect(fd, (void *) &ss, len) == 0) {
 				rv = 0;
 			} else if ((errno == EAGAIN) || (errno == EINPROGRESS)) {
-				nni_posix_pfd_arm(&c->pfd, NNI_POLL_OUT);
-				nni_mtx_unlock(&d->mtx);
-				return;
+				rv = nni_posix_pfd_arm(&c->pfd, NNI_POLL_OUT);
+				if (rv == 0) {
+					nni_mtx_unlock(&d->mtx);
+					return;
+				}
 			} else {
 				rv = nni_plat_errno(errno);
 			}
