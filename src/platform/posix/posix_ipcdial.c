@@ -31,21 +31,33 @@ ipc_dialer_close(void *arg)
 {
 	ipc_dialer *d = arg;
 	nni_mtx_lock(&d->mtx);
-	if (!d->closed) {
-		nni_aio *aio;
-		d->closed = true;
-		while ((aio = nni_list_first(&d->connq)) != NULL) {
-			nni_ipc_conn *c;
-			nni_list_remove(&d->connq, aio);
-			if ((c = nni_aio_get_prov_data(aio)) != NULL) {
-				c->dial_aio = NULL;
-				nni_aio_set_prov_data(aio, NULL);
-				nng_stream_close(&c->stream);
-				nng_stream_stop(&c->stream);
-				nng_stream_free(&c->stream);
-			}
-			nni_aio_finish_error(aio, NNG_ECLOSED);
+	if (d->closed) {
+		nni_mtx_unlock(&d->mtx);
+		return;
+	}
+	d->closed = true;
+	for (;;) {
+		nni_aio      *aio;
+		nni_ipc_conn *c = NULL;
+		if ((aio = nni_list_first(&d->connq)) == NULL) {
+			break;
 		}
+		nni_list_remove(&d->connq, aio);
+		if ((c = nni_aio_get_prov_data(aio)) != NULL) {
+			c->dial_aio = NULL;
+			nni_aio_set_prov_data(aio, NULL);
+		}
+		// Stopping the stream waits for the poll thread to reap it,
+		// and that thread may be blocked on d->mtx in the dial
+		// callback, so the stop must run without the lock held.
+		nni_mtx_unlock(&d->mtx);
+		if (c != NULL) {
+			nng_stream_close(&c->stream);
+			nng_stream_stop(&c->stream);
+			nng_stream_free(&c->stream);
+		}
+		nni_mtx_lock(&d->mtx);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
 	}
 	nni_mtx_unlock(&d->mtx);
 }
@@ -124,7 +136,30 @@ nni_posix_ipc_dialer_cb(void *arg, unsigned ev)
 	} else {
 		socklen_t sz = sizeof(int);
 		int       fd = nni_posix_pfd_fd(&c->pfd);
-		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &rv, &sz) < 0) {
+		struct sockaddr_storage ss;
+		struct sockaddr_storage peer;
+		socklen_t               plen = sizeof(peer);
+		socklen_t               len;
+		if ((getpeername(fd, (void *) &peer, &plen) != 0) &&
+		    (errno == ENOTCONN) &&
+		    ((len = nni_posix_nn2sockaddr(&ss, &c->sa)) != 0)) {
+			// The first connect() returned EAGAIN, so the socket
+			// is not connected yet. Retry it now, unless the test
+			// hook asks us to keep the dial pending.
+			if (d->no_connect) {
+				nni_mtx_unlock(&d->mtx);
+				return;
+			}
+			if (connect(fd, (void *) &ss, len) == 0) {
+				rv = 0;
+			} else if ((errno == EAGAIN) || (errno == EINPROGRESS)) {
+				nni_posix_pfd_arm(&c->pfd, NNI_POLL_OUT);
+				nni_mtx_unlock(&d->mtx);
+				return;
+			} else {
+				rv = nni_plat_errno(errno);
+			}
+		} else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &rv, &sz) < 0) {
 			rv = errno;
 		}
 		if (rv == EINPROGRESS) {
@@ -226,7 +261,6 @@ ipc_dialer_dial(void *arg, nni_aio *aio)
 		if ((rv = nni_posix_pfd_arm(&c->pfd, NNI_POLL_OUT)) != 0) {
 			goto error;
 		}
-		c->dial_aio = NULL;
 		nni_aio_set_prov_data(aio, c);
 		nni_list_append(&d->connq, aio);
 		nni_mtx_unlock(&d->mtx);
