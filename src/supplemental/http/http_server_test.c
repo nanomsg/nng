@@ -1793,8 +1793,8 @@ test_server_scheme_reuse(void)
 	NUTS_TRUE(s_v4_any == s_v4_http4);
 	NUTS_TRUE(s_v4_any == s_v4_ws4);
 
-	// Unsuffixed wildcard host reuses across http/ws, while staying
-	// distinct from family-pinned http4.
+	// Unsuffixed wildcard host reuses across http/ws, with the same
+	// effective family as http4 only in an IPv4-only build.
 	NUTS_PASS(nng_url_parse(&u_any, "http://:8080"));
 	NUTS_PASS(nng_url_parse(&u_ws, "ws://:8080"));
 	NUTS_PASS(nng_http_server_hold(&s_any, u_any));
@@ -1804,7 +1804,11 @@ test_server_scheme_reuse(void)
 	NUTS_PASS(nng_url_parse(&u_http4, "http4://:8080"));
 	NUTS_PASS(nng_url_parse(&u_ws4, "ws4://:8080"));
 	NUTS_PASS(nng_http_server_hold(&s_http4, u_http4));
+#ifdef NNG_ENABLE_IPV6
 	NUTS_TRUE(s_http4 != s_any);
+#else
+	NUTS_TRUE(s_http4 == s_any);
+#endif
 	NUTS_PASS(nng_http_server_hold(&s_ws4, u_ws4));
 	NUTS_TRUE(s_http4 == s_ws4);
 
@@ -1862,7 +1866,32 @@ test_server_scheme_reuse(void)
 	nng_url_free(u_v4_any);
 }
 
+static void
+test_server_hostname_reuse(void)
+{
+	nng_url         *ws4;
+	nng_url         *http;
+	nng_http_server *first;
+	nng_http_server *second;
+
+	NUTS_PASS(nng_url_parse(&ws4, "ws4://localhost:8080"));
+	NUTS_PASS(nng_url_parse(&http, "http://localhost:8080"));
+	NUTS_PASS(nng_http_server_hold(&first, ws4));
+	NUTS_PASS(nng_http_server_hold(&second, http));
+#ifdef NNG_ENABLE_IPV6
+	// An unpinned name may also resolve to IPv6.
+	NUTS_TRUE(first != second);
+#else
+	NUTS_TRUE(first == second);
+#endif
+	nng_http_server_release(second);
+	nng_http_server_release(first);
+	nng_url_free(http);
+	nng_url_free(ws4);
+}
+
 NUTS_TESTS = {
+	{ "server hostname reuse", test_server_hostname_reuse },
 	{ "server basic", test_server_basic },
 	{ "server empty uri query", test_server_empty_uri_query },
 	{ "server unix", test_server_unix },

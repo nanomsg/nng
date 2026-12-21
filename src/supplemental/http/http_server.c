@@ -844,7 +844,13 @@ http_server_family(const nng_url *stream_url)
 	    (nni_parse_ip(stream_url->u_hostname, &sa) == 0)) {
 		return (sa.s_family);
 	}
+#ifdef NNG_ENABLE_IPV6
+	// Do not resolve an unpinned hostname separately from the listener.
 	return (NNG_AF_UNSPEC);
+#else
+	// Wildcards and unpinned hostnames can only select IPv4.
+	return (NNG_AF_INET);
+#endif
 }
 
 static nng_err
