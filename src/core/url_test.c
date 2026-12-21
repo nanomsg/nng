@@ -393,8 +393,62 @@ test_url_bad_scheme(void)
 	NUTS_NULL(url);
 	NUTS_FAIL(nng_url_parse(&url, "http:www.google.com"), NNG_EINVAL);
 	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "://127.0.0.1:80"), NNG_EINVAL);
+	NUTS_NULL(url);
 	NUTS_FAIL(nng_url_parse(&url, "nosuch://bogus"), NNG_ENOTSUP);
 	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "tc://127.0.0.1:80"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "t://127.0.0.1:80"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "ht://example.com"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "w://example.com"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "tls://127.0.0.1:80"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "in://foo"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "http5://example.com"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+	NUTS_FAIL(nng_url_parse(&url, "tcp44://127.0.0.1:80"), NNG_ENOTSUP);
+	NUTS_NULL(url);
+}
+
+void
+test_url_ip_family_schemes(void)
+{
+	struct {
+		const char *raw;
+		const char *scheme;
+		uint16_t    port;
+	} cases[] = {
+		{ "http4://example.com", "http4", 80 },
+		{ "http6://example.com", "http6", 80 },
+		{ "https4://example.com", "https4", 443 },
+		{ "https6://example.com", "https6", 443 },
+		{ "tcp4://127.0.0.1:8080", "tcp4", 8080 },
+		{ "tcp6://[::1]:8080", "tcp6", 8080 },
+		{ "tls+tcp4://127.0.0.1:8443", "tls+tcp4", 8443 },
+		{ "tls+tcp6://[::1]:8443", "tls+tcp6", 8443 },
+		{ "ws4://example.com", "ws4", 80 },
+		{ "ws6://example.com", "ws6", 80 },
+		{ "wss4://example.com", "wss4", 443 },
+		{ "wss6://example.com", "wss6", 443 },
+		{ "udp4://127.0.0.1:5000", "udp4", 5000 },
+		{ "udp6://[::1]:5000", "udp6", 5000 },
+		{ "dtls4://127.0.0.1:5443", "dtls4", 5443 },
+		{ "dtls6://[::1]:5443", "dtls6", 5443 },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		nng_url *url = NULL;
+		NUTS_PASS(nng_url_parse(&url, cases[i].raw));
+		NUTS_ASSERT(url != NULL);
+		NUTS_MATCH(nng_url_scheme(url), cases[i].scheme);
+		NUTS_TRUE(nng_url_port(url) == cases[i].port);
+		nng_url_free(url);
+	}
 }
 
 void
@@ -644,6 +698,7 @@ NUTS_TESTS = {
 	{ "url clone path url", test_url_clone_path_url },
 	{ "url ssh", test_url_ssh },
 	{ "url bad scheme", test_url_bad_scheme },
+	{ "url ip family schemes", test_url_ip_family_schemes },
 	{ "url bad v6", test_url_bad_ipv6 },
 	{ "url canonify", test_url_canonify },
 	{ "url path resolve", test_url_path_resolve },
