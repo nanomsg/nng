@@ -402,7 +402,7 @@ nni_win_resolv_sysinit(nng_init_params *params)
 	}
 
 	for (int16_t i = 0; i < resolv_num_thr; i++) {
-		int rv = nni_thr_init(&resolv_thrs[i], resolv_worker, NULL);
+		int rv = nni_thr_init(&resolv_thrs[i], resolv_worker, (void *) (intptr_t) i);
 		if (rv != 0) {
 			nni_win_resolv_sysfini();
 			return (rv);
