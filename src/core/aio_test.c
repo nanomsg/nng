@@ -174,6 +174,21 @@ test_provider_cancel(void)
 }
 
 void
+test_consumer_abort_before_start(void)
+{
+	nng_aio *aio;
+	int      rv = 0;
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_abort(aio, NNG_ESTATE);
+	NUTS_TRUE(!nni_aio_start(aio, cancel, &rv));
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ESTATE);
+	NUTS_TRUE(rv == 0);
+	nng_aio_free(aio);
+}
+
+void
 test_consumer_cancel(void)
 {
 	nng_aio   *a;
@@ -869,6 +884,7 @@ NUTS_TESTS = {
 	{ "sleep fini many", test_sleep_fini_many },
 	{ "insane nio", test_insane_nio },
 	{ "provider cancel", test_provider_cancel },
+	{ "consumer abort before start", test_consumer_abort_before_start },
 	{ "consumer cancel", test_consumer_cancel },
 	{ "consumer cancel pending no output",
 	    test_consumer_cancel_pending_no_output },
