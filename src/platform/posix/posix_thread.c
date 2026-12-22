@@ -34,7 +34,7 @@
 #endif
 
 static pthread_mutex_t nni_plat_init_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile int    nni_plat_inited    = 0;
+static nni_atomic_bool nni_plat_inited;
 static int             nni_plat_forked    = 0;
 
 pthread_condattr_t  nni_cvattr;
@@ -346,12 +346,12 @@ nni_plat_init(int (*helper)(void))
 	if (nni_plat_forked) {
 		nni_panic("nng is not fork-reentrant safe");
 	}
-	if (nni_plat_inited) {
+	if (nni_atomic_get_bool(&nni_plat_inited)) {
 		return (0); // fast path
 	}
 
 	pthread_mutex_lock(&nni_plat_init_lock);
-	if (nni_plat_inited) { // check again under the lock to be sure
+	if (nni_atomic_get_bool(&nni_plat_inited)) {
 		pthread_mutex_unlock(&nni_plat_init_lock);
 		return (0);
 	}
@@ -420,7 +420,7 @@ nni_plat_init(int (*helper)(void))
 		return (NNG_ENOMEM);
 	}
 	if ((rv = helper()) == 0) {
-		nni_plat_inited = 1;
+		nni_atomic_set_bool(&nni_plat_inited, true);
 	}
 	pthread_mutex_unlock(&nni_plat_init_lock);
 
@@ -431,12 +431,12 @@ void
 nni_plat_fini(void)
 {
 	pthread_mutex_lock(&nni_plat_init_lock);
-	if (nni_plat_inited) {
+	if (nni_atomic_get_bool(&nni_plat_inited)) {
 		nni_posix_resolv_sysfini();
 		nni_posix_pollq_sysfini();
 		pthread_mutexattr_destroy(&nni_mxattr);
 		pthread_condattr_destroy(&nni_cvattr);
-		nni_plat_inited = 0;
+		nni_atomic_set_bool(&nni_plat_inited, false);
 	}
 	pthread_mutex_unlock(&nni_plat_init_lock);
 }
