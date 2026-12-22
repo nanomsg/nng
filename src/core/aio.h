@@ -241,6 +241,7 @@ struct nng_aio {
 	bool         a_stopped; // Debug - start failed because AIO was stopped
 	bool         a_started; // Operation successfully started
 	bool         a_finishing; // Direct completion is preparing its task
+	bool         a_done;      // Result published; callback can still run
 	nni_task     a_task;
 
 	// Read/write operations.
