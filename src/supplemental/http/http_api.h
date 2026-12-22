@@ -335,6 +335,10 @@ extern void nni_http_client_connect(nni_http_client *, nng_aio *);
 // ones associated with the connection.
 extern void nni_http_transact_conn(nni_http_conn *, nng_aio *);
 
+#ifdef NNG_TEST_LIB
+extern void nni_http_test_txn_hook(nni_cb, void *);
+#endif
+
 // nni_http_transact is used to execute a single transaction to a server.
 // The connection is opened, and will be closed when the transaction is
 // complete.  Note that this will fail with NNG_ENOTSUP if the server attempts

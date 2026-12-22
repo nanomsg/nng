@@ -174,6 +174,21 @@ test_provider_cancel(void)
 }
 
 void
+test_consumer_abort_before_start(void)
+{
+	nng_aio *aio;
+	int      rv = 0;
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_abort(aio, NNG_ESTATE);
+	NUTS_TRUE(!nni_aio_start(aio, cancel, &rv));
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ESTATE);
+	NUTS_TRUE(rv == 0);
+	nng_aio_free(aio);
+}
+
+void
 test_consumer_cancel(void)
 {
 	nng_aio   *a;
@@ -192,6 +207,143 @@ test_consumer_cancel(void)
 
 	nng_aio_free(a);
 	NUTS_CLOSE(s1);
+}
+
+typedef struct cancel_gate {
+	nng_mtx *mtx;
+	nng_cv  *cv;
+	bool     entered;
+	bool     release;
+} cancel_gate;
+
+static void
+cancel_gate_cb(void *arg)
+{
+	cancel_gate *gate = arg;
+
+	nng_mtx_lock(gate->mtx);
+	gate->entered = true;
+	nng_cv_wake(gate->cv);
+	while (!gate->release) {
+		nng_cv_wait(gate->cv);
+	}
+	nng_mtx_unlock(gate->mtx);
+}
+
+static void
+cancel_gate_wait(cancel_gate *gate)
+{
+	nng_mtx_lock(gate->mtx);
+	while (!gate->entered) {
+		nng_cv_wait(gate->cv);
+	}
+	nng_mtx_unlock(gate->mtx);
+}
+
+static void
+cancel_gate_release(cancel_gate *gate)
+{
+	nng_mtx_lock(gate->mtx);
+	gate->release = true;
+	nng_cv_wake(gate->cv);
+	nng_mtx_unlock(gate->mtx);
+}
+
+void
+test_consumer_cancel_pending_no_output(void)
+{
+	cancel_gate gate = { 0 };
+	nng_aio    *aio;
+
+	NUTS_PASS(nng_mtx_alloc(&gate.mtx));
+	NUTS_PASS(nng_cv_alloc(&gate.cv, gate.mtx));
+	NUTS_PASS(nng_aio_alloc(&aio, cancel_gate_cb, &gate));
+	nng_sleep_aio(0, aio);
+
+	cancel_gate_wait(&gate);
+	NUTS_TRUE(nng_aio_busy(aio));
+	nng_aio_cancel(aio);
+	cancel_gate_release(&gate);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+
+	nng_aio_free(aio);
+	nng_cv_free(gate.cv);
+	nng_mtx_free(gate.mtx);
+}
+
+void
+test_consumer_cancel_received_pending_callback(void)
+{
+	cancel_gate gate = { 0 };
+	nng_socket  tx;
+	nng_socket  rx;
+	nng_aio    *aio;
+	nng_msg    *msg;
+
+	NUTS_OPEN(tx);
+	NUTS_OPEN(rx);
+	NUTS_MARRY(tx, rx);
+	NUTS_PASS(nng_mtx_alloc(&gate.mtx));
+	NUTS_PASS(nng_cv_alloc(&gate.cv, gate.mtx));
+	NUTS_PASS(nng_aio_alloc(&aio, cancel_gate_cb, &gate));
+	nng_aio_set_timeout(aio, 1000);
+	NUTS_SEND(tx, "hello");
+	nng_socket_recv(rx, aio);
+
+	cancel_gate_wait(&gate);
+	NUTS_TRUE(nng_aio_busy(aio));
+	nng_aio_cancel(aio);
+	cancel_gate_release(&gate);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_TRUE((msg = nng_aio_get_msg(aio)) != NULL);
+	nng_aio_set_msg(aio, NULL);
+
+	nng_msg_free(msg);
+	nng_aio_free(aio);
+	nng_cv_free(gate.cv);
+	nng_mtx_free(gate.mtx);
+	NUTS_CLOSE(tx);
+	NUTS_CLOSE(rx);
+}
+
+void
+test_consumer_cancel_sent_pending_callback(void)
+{
+	cancel_gate gate = { 0 };
+	nng_socket  tx;
+	nng_socket  rx;
+	nng_aio    *aio;
+	nng_msg    *msg;
+
+	NUTS_OPEN(tx);
+	NUTS_OPEN(rx);
+	NUTS_MARRY(tx, rx);
+	NUTS_PASS(nng_socket_set_ms(rx, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_mtx_alloc(&gate.mtx));
+	NUTS_PASS(nng_cv_alloc(&gate.cv, gate.mtx));
+	NUTS_PASS(nng_aio_alloc(&aio, cancel_gate_cb, &gate));
+	nng_aio_set_timeout(aio, 1000);
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_socket_send(tx, aio);
+
+	cancel_gate_wait(&gate);
+	NUTS_TRUE(nng_aio_busy(aio));
+	nng_aio_cancel(aio);
+	cancel_gate_release(&gate);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_NULL(nng_aio_get_msg(aio));
+	NUTS_PASS(nng_recvmsg(rx, &msg, 0));
+
+	nng_msg_free(msg);
+	nng_aio_free(aio);
+	nng_cv_free(gate.cv);
+	nng_mtx_free(gate.mtx);
+	NUTS_CLOSE(tx);
+	NUTS_CLOSE(rx);
 }
 
 void
@@ -732,7 +884,14 @@ NUTS_TESTS = {
 	{ "sleep fini many", test_sleep_fini_many },
 	{ "insane nio", test_insane_nio },
 	{ "provider cancel", test_provider_cancel },
+	{ "consumer abort before start", test_consumer_abort_before_start },
 	{ "consumer cancel", test_consumer_cancel },
+	{ "consumer cancel pending no output",
+	    test_consumer_cancel_pending_no_output },
+	{ "consumer cancel received pending callback",
+	    test_consumer_cancel_received_pending_callback },
+	{ "consumer cancel sent pending callback",
+	    test_consumer_cancel_sent_pending_callback },
 	{ "traffic", test_traffic },
 	{ "explicit timeout", test_explicit_timeout },
 	{ "explicit expire", test_explicit_expiration },
