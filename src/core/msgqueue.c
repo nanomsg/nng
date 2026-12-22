@@ -216,21 +216,33 @@ nni_msgq_cancel(nni_aio *aio, void *arg, nng_err rv)
 	nni_mtx_unlock(&mq->mq_lock);
 }
 
+static bool
+nni_msgq_aio_start(nni_msgq *mq, nni_aio *aio, bool ready)
+{
+	if (!((ready || mq->mq_closed)
+	            ? nni_aio_start_immediate(aio, nni_msgq_cancel, mq)
+	            : nni_aio_start(aio, nni_msgq_cancel, mq))) {
+		return (false);
+	}
+	// Only a started aio is guaranteed its callback if it is also stopping.
+	if (mq->mq_closed) {
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+		return (false);
+	}
+	return (true);
+}
+
 void
 nni_msgq_aio_put(nni_msgq *mq, nni_aio *aio)
 {
 	nni_mtx_lock(&mq->mq_lock);
-
-	// If this is an instantaneous poll operation, and the queue has
-	// no room, nobody is waiting to receive, then report NNG_ETIMEDOUT.
-	if (!nni_aio_start(aio, nni_msgq_cancel, mq)) {
-		nni_mtx_unlock(&mq->mq_lock);
-		return;
+	if (nni_msgq_aio_start(mq, aio,
+	        (mq->mq_len < mq->mq_cap) ||
+	            !nni_list_empty(&mq->mq_aio_getq))) {
+		nni_aio_list_append(&mq->mq_aio_putq, aio);
+		nni_msgq_run_putq(mq);
+		nni_msgq_run_notify(mq);
 	}
-	nni_aio_list_append(&mq->mq_aio_putq, aio);
-	nni_msgq_run_putq(mq);
-	nni_msgq_run_notify(mq);
-
 	nni_mtx_unlock(&mq->mq_lock);
 }
 
@@ -238,15 +250,13 @@ void
 nni_msgq_aio_get(nni_msgq *mq, nni_aio *aio)
 {
 	nni_mtx_lock(&mq->mq_lock);
-	if (!nni_aio_start(aio, nni_msgq_cancel, mq)) {
-		nni_mtx_unlock(&mq->mq_lock);
-		return;
+	if (nni_msgq_aio_start(mq, aio,
+	        (mq->mq_len != 0) || !nni_list_empty(&mq->mq_aio_putq))) {
+		nni_aio_list_append(&mq->mq_aio_getq, aio);
+		nni_msgq_run_getq(mq);
+		nni_msgq_run_putq(mq);
+		nni_msgq_run_notify(mq);
 	}
-
-	nni_aio_list_append(&mq->mq_aio_getq, aio);
-	nni_msgq_run_getq(mq);
-	nni_msgq_run_notify(mq);
-
 	nni_mtx_unlock(&mq->mq_lock);
 }
 
@@ -391,6 +401,8 @@ nni_msgq_resize(nni_msgq *mq, int cap)
 
 out:
 	// Wake everyone up -- we changed everything.
+	nni_msgq_run_putq(mq);
+	nni_msgq_run_notify(mq);
 	nni_mtx_unlock(&mq->mq_lock);
 	return (0);
 }

@@ -199,6 +199,7 @@ test_bus_aio_stopped(void)
 	nng_aio   *aio1;
 	nng_aio   *aio2;
 	nng_msg   *msg;
+	nng_msg   *attached;
 
 	NUTS_PASS(nng_bus0_open(&s1));
 	NUTS_PASS(nng_msg_alloc(&msg, 0));
@@ -206,6 +207,8 @@ test_bus_aio_stopped(void)
 	NUTS_PASS(nng_aio_alloc(&aio2, NULL, NULL));
 	nng_aio_stop(aio1);
 	nng_aio_stop(aio2);
+	nng_aio_set_timeout(aio1, NNG_DURATION_ZERO);
+	nng_aio_set_timeout(aio2, NNG_DURATION_ZERO);
 
 	nng_socket_recv(s1, aio1);
 	nng_aio_wait(aio1);
@@ -215,10 +218,14 @@ test_bus_aio_stopped(void)
 	nng_socket_send(s1, aio2);
 	nng_aio_wait(aio2);
 	NUTS_FAIL(nng_aio_result(aio2), NNG_ESTOPPED);
+	attached = nng_aio_get_msg(aio2);
+	NUTS_TRUE(attached == msg);
 
 	nng_aio_free(aio1);
 	nng_aio_free(aio2);
-	nng_msg_free(msg);
+	if (attached != NULL) {
+		nng_msg_free(msg);
+	}
 	NUTS_CLOSE(s1);
 }
 
@@ -252,6 +259,75 @@ test_bus_send_no_pipes(void)
 	NUTS_SEND(s1, "DROP1");
 	NUTS_SEND(s1, "DROP2");
 	NUTS_CLOSE(s1);
+}
+
+static void
+test_bus_send_nonblock(void)
+{
+	nng_socket s;
+	nng_msg   *msg;
+
+	NUTS_PASS(nng_bus0_open(&s));
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_sendmsg(s, msg, NNG_FLAG_NONBLOCK));
+	NUTS_CLOSE(s);
+}
+
+static void
+test_bus_send_zero_timeout(void)
+{
+	nng_socket s;
+	nng_aio   *aio;
+	nng_msg   *msg;
+
+	NUTS_PASS(nng_bus0_open(&s));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, NNG_DURATION_ZERO);
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_socket_send(s, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_ASSERT(nng_aio_get_msg(aio) == NULL);
+	nng_aio_free(aio);
+	NUTS_CLOSE(s);
+}
+
+static void
+test_bus_send_expired(void)
+{
+	nng_socket s;
+	nng_aio   *aio;
+	nng_msg   *msg;
+	nng_msg   *attached;
+
+	NUTS_PASS(nng_bus0_open(&s));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, NNG_DURATION_ZERO);
+	nng_aio_set_expire(aio, nng_clock());
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_socket_send(s, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
+	attached = nng_aio_get_msg(aio);
+	NUTS_TRUE(attached == msg);
+	nng_aio_free(aio);
+	if (attached != NULL) {
+		nng_msg_free(msg);
+	}
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, NNG_DURATION_ZERO);
+	nng_aio_set_expire(aio, nng_clock() + SECOND);
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_socket_send(s, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_ASSERT(nng_aio_get_msg(aio) == NULL);
+	nng_aio_free(aio);
+	NUTS_CLOSE(s);
 }
 
 static void
@@ -550,6 +626,9 @@ TEST_LIST = {
 	{ "bus poll read", test_bus_poll_readable },
 	{ "bus poll write", test_bus_poll_writeable },
 	{ "bus send no pipes", test_bus_send_no_pipes },
+	{ "bus send nonblock", test_bus_send_nonblock },
+	{ "bus send zero timeout", test_bus_send_zero_timeout },
+	{ "bus send expired", test_bus_send_expired },
 	{ "bus send flood", test_bus_send_flood },
 	{ "bus recv cancel", test_bus_recv_cancel },
 	{ "bus close recv abort", test_bus_close_recv_abort },

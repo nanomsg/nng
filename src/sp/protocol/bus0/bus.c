@@ -301,12 +301,15 @@ bus0_sock_send(void *arg, nni_aio *aio)
 	uint32_t   sender = 0;
 	size_t     len;
 
+	// this test is so that we detect when the aio itself is terminated,
+	// otherwise we could loop forever.
+	if (!nni_aio_start_immediate(aio, NULL, NULL)) {
+		return;
+	}
+
 	msg = nni_aio_get_msg(aio);
 	len = nni_msg_len(msg);
 	nni_aio_set_msg(aio, NULL);
-
-	// this test is so that we detect when the aio itself is terminated,
-	// otherwise we could loop forever.
 
 	if (s->raw) {
 		// In raw mode, we look for the message header, to see if it
@@ -321,11 +324,6 @@ bus0_sock_send(void *arg, nni_aio *aio)
 	}
 
 	nni_mtx_lock(&s->mtx);
-
-	if (!nni_aio_start(aio, NULL, NULL)) {
-		nni_mtx_unlock(&s->mtx);
-		return;
-	}
 
 	if (nni_list_empty(&s->pipes)) {
 		BUMP_STAT(&s->stat_tx_nopipe);
