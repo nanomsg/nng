@@ -2,6 +2,7 @@
 // Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 // Copyright 2026 Ugur Celik <info@uc.surf>
+// Copyright 2026 shikokuchuo <53399081+shikokuchuo@users.noreply.github.com>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -223,7 +224,10 @@ nni_msgq_aio_put(nni_msgq *mq, nni_aio *aio)
 
 	// If this is an instantaneous poll operation, and the queue has
 	// no room, nobody is waiting to receive, then report NNG_ETIMEDOUT.
-	if (!nni_aio_start(aio, nni_msgq_cancel, mq)) {
+	if (((nni_aio_get_timeout(aio) != NNG_DURATION_ZERO) ||
+	        ((mq->mq_len >= mq->mq_cap) &&
+	            nni_list_empty(&mq->mq_aio_getq))) &&
+	    !nni_aio_start(aio, nni_msgq_cancel, mq)) {
 		nni_mtx_unlock(&mq->mq_lock);
 		return;
 	}
@@ -238,7 +242,9 @@ void
 nni_msgq_aio_get(nni_msgq *mq, nni_aio *aio)
 {
 	nni_mtx_lock(&mq->mq_lock);
-	if (!nni_aio_start(aio, nni_msgq_cancel, mq)) {
+	if (((nni_aio_get_timeout(aio) != NNG_DURATION_ZERO) ||
+	        ((mq->mq_len == 0) && nni_list_empty(&mq->mq_aio_putq))) &&
+	    !nni_aio_start(aio, nni_msgq_cancel, mq)) {
 		nni_mtx_unlock(&mq->mq_lock);
 		return;
 	}

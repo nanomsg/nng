@@ -1,6 +1,7 @@
 //
 // Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
+// Copyright 2026 shikokuchuo <53399081+shikokuchuo@users.noreply.github.com>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -303,7 +304,6 @@ bus0_sock_send(void *arg, nni_aio *aio)
 
 	msg = nni_aio_get_msg(aio);
 	len = nni_msg_len(msg);
-	nni_aio_set_msg(aio, NULL);
 
 	// this test is so that we detect when the aio itself is terminated,
 	// otherwise we could loop forever.
@@ -322,10 +322,12 @@ bus0_sock_send(void *arg, nni_aio *aio)
 
 	nni_mtx_lock(&s->mtx);
 
-	if (!nni_aio_start(aio, NULL, NULL)) {
+	if ((nni_aio_get_timeout(aio) != NNG_DURATION_ZERO) &&
+	    !nni_aio_start(aio, NULL, NULL)) {
 		nni_mtx_unlock(&s->mtx);
 		return;
 	}
+	nni_aio_set_msg(aio, NULL);
 
 	if (nni_list_empty(&s->pipes)) {
 		BUMP_STAT(&s->stat_tx_nopipe);
