@@ -175,6 +175,10 @@ extern void nni_aio_reset(nni_aio *);
 // the operation is not cancelable.
 extern bool nni_aio_start(nni_aio *, nni_aio_cancel_fn, void *);
 
+// nni_aio_start_immediate also admits a relative zero timeout. The provider
+// must guarantee synchronous completion, and all other admission checks apply.
+extern bool nni_aio_start_immediate(nni_aio *, nni_aio_cancel_fn, void *);
+
 extern void nni_sleep_aio(nni_duration, nni_aio *);
 
 // nni_aio_skip_callback indicates that the caller would like to not run a
