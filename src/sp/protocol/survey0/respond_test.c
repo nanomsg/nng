@@ -459,11 +459,75 @@ test_resp_ctx_send_nonblock(void)
 	nng_ctx_send(ctx, aio);
 
 	nng_aio_wait(aio);
-	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
+	NUTS_PASS(nng_aio_result(aio));
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
 	nng_aio_free(aio);
-	nng_msg_free(msg);
+}
+
+static void
+test_resp_ctx_send_nonblock_busy(void)
+{
+	nng_socket resp;
+	nng_socket surv;
+	nng_ctx    ctx[10];
+	nng_aio   *aio[10];
+	nng_msg   *msg;
+	int        num_good = 0;
+	int        num_fail = 0;
+
+	NUTS_PASS(nng_surveyor0_open_raw(&surv));
+	NUTS_PASS(nng_respondent0_open(&resp));
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_RECVTIMEO, 1000));
+	for (int i = 0; i < 10; i++) {
+		NUTS_PASS(nng_ctx_open(&ctx[i], resp));
+		NUTS_PASS(nng_aio_alloc(&aio[i], NULL, NULL));
+		nng_aio_set_timeout(aio[i], 1000);
+	}
+	NUTS_MARRY(surv, resp);
+
+	for (unsigned i = 0; i < 10; i++) {
+		NUTS_PASS(nng_msg_alloc(&msg, 0));
+		NUTS_PASS(nng_msg_append_u32(msg, i | 0x80000000u));
+		nng_ctx_recv(ctx[i], aio[i]);
+		NUTS_PASS(nng_sendmsg(surv, msg, 0));
+	}
+	for (int i = 0; i < 10; i++) {
+		nng_aio_wait(aio[i]);
+		NUTS_PASS(nng_aio_result(aio[i]));
+	}
+	for (int i = 0; i < 10; i++) {
+		nng_aio_set_timeout(aio[i], 0);
+		nng_ctx_send(ctx[i], aio[i]);
+	}
+	for (int i = 0; i < 10; i++) {
+		nng_aio_wait(aio[i]);
+		if (nng_aio_result(aio[i]) == NNG_OK) {
+			num_good++;
+			continue;
+		}
+		NUTS_FAIL(nng_aio_result(aio[i]), NNG_ETIMEDOUT);
+		num_fail++;
+		// A timed out reply can be retried.
+		nng_aio_set_timeout(aio[i], 1000);
+		nng_ctx_send(ctx[i], aio[i]);
+	}
+	NUTS_TRUE(num_good > 0);
+	NUTS_TRUE(num_fail > 0);
+
+	for (int i = 0; i < 10; i++) {
+		NUTS_PASS(nng_recvmsg(surv, &msg, 0));
+		nng_msg_free(msg);
+	}
+	for (int i = 0; i < 10; i++) {
+		nng_aio_wait(aio[i]);
+		NUTS_PASS(nng_aio_result(aio[i]));
+		nng_aio_free(aio[i]);
+		nng_ctx_close(ctx[i]);
+	}
+	NUTS_CLOSE(surv);
+	NUTS_CLOSE(resp);
 }
 
 void
@@ -592,6 +656,8 @@ TEST_LIST = {
 	    test_resp_close_pipe_context_send },
 	{ "respond close context send", test_resp_close_context_send },
 	{ "respond context send nonblock", test_resp_ctx_send_nonblock },
+	{ "respond context send nonblock busy",
+	    test_resp_ctx_send_nonblock_busy },
 	{ "respond context recv nonblock", test_resp_ctx_recv_nonblock },
 	{ "respond recv garbage", test_resp_recv_garbage },
 	{ "respond ttl option", test_resp_ttl_option },
