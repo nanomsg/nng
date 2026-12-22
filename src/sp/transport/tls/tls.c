@@ -112,6 +112,10 @@ tlstran_pipe_close(void *arg)
 {
 	tlstran_pipe *p = arg;
 
+	nni_mtx_lock(&p->mtx);
+	p->closed = true;
+	nni_mtx_unlock(&p->mtx);
+
 	nni_aio_close(p->rxaio);
 	nni_aio_close(p->txaio);
 	nni_aio_close(p->negoaio);
@@ -325,6 +329,14 @@ tlstran_pipe_send_cb(void *arg)
 	n = nni_aio_count(txaio);
 	nni_aio_iov_advance(txaio, n);
 	if (nni_aio_iov_count(txaio) > 0) {
+		if (p->closed) {
+			// txaio is stopped: a transfer submitted now would
+			// never complete, and neither would aio.
+			nni_aio_list_remove(aio);
+			nni_mtx_unlock(&p->mtx);
+			nni_aio_finish_error(aio, NNG_ECLOSED);
+			return;
+		}
 		nng_stream_send(p->tls, txaio);
 		nni_mtx_unlock(&p->mtx);
 		return;
@@ -355,6 +367,14 @@ tlstran_pipe_recv_cb(void *arg)
 	aio = nni_list_first(&p->recvq);
 
 	if ((rv = nni_aio_result(p->rxaio)) != 0) {
+		goto recv_error;
+	}
+
+	// The pipe may have been closed while this callback was pending.
+	// tlstran_pipe_close stops rxaio, so a read submitted now would never
+	// complete, and the aios waiting in recvq would never finish.
+	if (p->closed) {
+		rv = NNG_ECLOSED;
 		goto recv_error;
 	}
 
@@ -475,6 +495,14 @@ tlstran_pipe_send_start(tlstran_pipe *p)
 	nni_iov  iov[3];
 	uint64_t len;
 
+	if (p->closed) {
+		while ((aio = nni_list_first(&p->sendq)) != NULL) {
+			nni_list_remove(&p->sendq, aio);
+			nni_aio_finish_error(aio, NNG_ECLOSED);
+		}
+		return;
+	}
+
 	if ((aio = nni_list_first(&p->sendq)) == NULL) {
 		return;
 	}
@@ -559,6 +587,14 @@ tlstran_pipe_recv_start(tlstran_pipe *p)
 	nni_aio *aio;
 	nni_iov  iov;
 	NNI_ASSERT(p->rxmsg == NULL);
+
+	if (p->closed) {
+		while ((aio = nni_list_first(&p->recvq)) != NULL) {
+			nni_list_remove(&p->recvq, aio);
+			nni_aio_finish_error(aio, NNG_ECLOSED);
+		}
+		return;
+	}
 
 	// Schedule a read of the IPC header.
 	aio         = p->rxaio;
