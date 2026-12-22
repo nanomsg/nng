@@ -236,7 +236,7 @@ struct nng_aio {
 	bool         a_expire_ok;  // Expire from sleep is ok
 	bool         a_expiring;   // Expiration in progress
 	bool         a_use_expire; // Use expire instead of timeout
-	bool         a_abort;      // Task was aborted
+	nng_err      a_abort;      // Pending abort reason for next start
 	bool         a_init;       // Initialized this
 	bool         a_stopped; // Debug - start failed because AIO was stopped
 	bool         a_started; // Operation successfully started
