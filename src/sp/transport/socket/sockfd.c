@@ -247,6 +247,7 @@ error:
 	if (rv == NNG_ECLOSED) {
 		rv = NNG_ECONNSHUT;
 	}
+	nni_list_remove(&ep->negopipes, p);
 	nng_stream_close(p->conn);
 
 	if ((uaio = ep->useraio) != NULL) {
@@ -475,6 +476,7 @@ sfd_tran_pipe_send(void *arg, nni_aio *aio)
 {
 	sfd_tran_pipe *p = arg;
 
+	nni_aio_reset(aio);
 	nni_mtx_lock(&p->mtx);
 	if (!nni_aio_start(aio, sfd_tran_pipe_send_cancel, p)) {
 		nni_mtx_unlock(&p->mtx);
@@ -543,6 +545,7 @@ sfd_tran_pipe_recv(void *arg, nni_aio *aio)
 {
 	sfd_tran_pipe *p = arg;
 
+	nni_aio_reset(aio);
 	nni_mtx_lock(&p->mtx);
 	if (!nni_aio_start(aio, sfd_tran_pipe_recv_cancel, p)) {
 		nni_mtx_unlock(&p->mtx);
@@ -736,7 +739,6 @@ sfd_tran_listener_init(void *arg, nng_url *url, nni_listener *nlistener)
 
 	if ((rv = nng_stream_listener_alloc_url(&ep->listener, url)) !=
 	    NNG_OK) {
-		sfd_tran_ep_fini(ep);
 		return (rv);
 	}
 
@@ -802,6 +804,7 @@ sfd_tran_ep_accept(void *arg, nni_aio *aio)
 {
 	sfd_tran_ep *ep = arg;
 
+	nni_aio_reset(aio);
 	nni_mtx_lock(&ep->mtx);
 	if (ep->closed) {
 		nni_mtx_unlock(&ep->mtx);

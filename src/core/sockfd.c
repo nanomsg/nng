@@ -63,6 +63,7 @@ sfd_listener_close(void *arg)
 	for (int i = 0; i < l->listen_cnt; i++) {
 		nni_sfd_close_fd(l->listen_q[i]);
 	}
+	l->listen_cnt = 0;
 	nni_mtx_unlock(&l->mtx);
 }
 
@@ -119,6 +120,7 @@ sfd_listener_accept(void *arg, nng_aio *aio)
 {
 	sfd_listener *l = arg;
 
+	nni_aio_reset(aio);
 	nni_mtx_lock(&l->mtx);
 	if (!nni_aio_start(aio, sfd_cancel_accept, l)) {
 		nni_mtx_unlock(&l->mtx);

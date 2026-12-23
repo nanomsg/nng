@@ -658,6 +658,88 @@ test_sfd_fd_dev_zero(void)
 #endif
 }
 
+void
+test_sfd_close_stop_queued_fd(void)
+{
+#ifdef NNG_HAVE_SOCKETPAIR
+	nng_stream_listener *l;
+	int                  fds[2];
+	int                  other_fd;
+
+	NUTS_PASS(nng_socket_pair(fds));
+	NUTS_PASS(nng_stream_listener_alloc(&l, "socket://"));
+	NUTS_PASS(nng_stream_listener_listen(l));
+	NUTS_PASS(nng_stream_listener_set_int(l, NNG_OPT_SOCKET_FD, fds[0]));
+
+	nng_stream_listener_close(l);
+	NUTS_ASSERT((other_fd = open("/dev/null", O_RDONLY)) >= 0);
+	nng_stream_listener_stop(l);
+	NUTS_ASSERT(fcntl(other_fd, F_GETFD) != -1);
+
+	close(other_fd);
+	close(fds[1]);
+	nng_stream_listener_free(l);
+#else
+	NUTS_SKIP("no socketpair");
+#endif
+}
+
+void
+test_sfd_accept_aio_reuse(void)
+{
+#ifdef NNG_HAVE_SOCKETPAIR
+	nng_stream_listener *l;
+	nng_stream          *s;
+	nng_aio             *aio;
+	int                  fds[2];
+
+	NUTS_PASS(nng_stream_listener_alloc(&l, "socket://"));
+	NUTS_PASS(nng_stream_listener_listen(l));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+
+	NUTS_PASS(nng_socket_pair(fds));
+	NUTS_PASS(nng_stream_listener_set_int(l, NNG_OPT_SOCKET_FD, fds[0]));
+
+	nng_aio_set_timeout(aio, 100);
+	nng_stream_listener_accept(l, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	s = nng_aio_get_output(aio, 0);
+	NUTS_ASSERT(s != NULL);
+	nng_stream_close(s);
+	nng_stream_free(s);
+	close(fds[1]);
+
+	// Timed-out accept on a reused AIO must clear stale output pointers.
+	nng_aio_set_timeout(aio, 20);
+	nng_stream_listener_accept(l, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
+	NUTS_NULL(nng_aio_get_output(aio, 0));
+
+	// Canceling an idle AIO must not cancel the subsequent accept.
+	nng_aio_cancel(aio);
+	NUTS_PASS(nng_socket_pair(fds));
+	NUTS_PASS(nng_stream_listener_set_int(l, NNG_OPT_SOCKET_FD, fds[0]));
+	nng_aio_set_timeout(aio, 100);
+	nng_stream_listener_accept(l, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	s = nng_aio_get_output(aio, 0);
+	NUTS_ASSERT(s != NULL);
+	nng_stream_close(s);
+	nng_stream_free(s);
+	close(fds[1]);
+
+	nng_aio_free(aio);
+	nng_stream_listener_close(l);
+	nng_stream_listener_stop(l);
+	nng_stream_listener_free(l);
+#else
+	NUTS_SKIP("no socketpair");
+#endif
+}
+
 NUTS_TESTS = {
 	{ "socket connect fail", test_sfd_connect_fail },
 	{ "socket malformed address", test_sfd_malformed_address },
@@ -679,5 +761,7 @@ NUTS_TESTS = {
 	{ "socket bad fd type", test_sfd_fd_option_type },
 	{ "socket invalid fd", test_sfd_fd_invalid_fd },
 	{ "socket dev zero", test_sfd_fd_dev_zero },
+	{ "socket close stop queued fd", test_sfd_close_stop_queued_fd },
+	{ "socket accept aio reuse", test_sfd_accept_aio_reuse },
 	{ NULL, NULL },
 };
