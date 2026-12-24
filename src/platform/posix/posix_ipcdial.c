@@ -160,8 +160,15 @@ nni_posix_ipc_dialer_cb(void *arg, unsigned ev)
 					nni_mtx_unlock(&d->mtx);
 					return;
 				}
+				// nni_posix_pfd_arm() already returns an NNG
+				// error, so skip the errno conversion below.
+				goto finish;
 			} else {
-				rv = nni_plat_errno(errno);
+				// Map the retry errors the same way as the
+				// initial connect(): no socket means refused.
+				rv = (errno == ENOENT) ? NNG_ECONNREFUSED
+				                       : nni_plat_errno(errno);
+				goto finish;
 			}
 		} else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &rv, &sz) < 0) {
 			rv = errno;
@@ -176,6 +183,7 @@ nni_posix_ipc_dialer_cb(void *arg, unsigned ev)
 		}
 	}
 
+finish:
 	c->dial_aio = NULL;
 	nni_aio_list_remove(aio);
 	nni_aio_set_prov_data(aio, NULL);
