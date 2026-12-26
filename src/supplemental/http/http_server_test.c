@@ -1354,6 +1354,30 @@ test_server_post_echo_tree(void)
 	server_free(&st);
 }
 
+static void
+http_err_or_ok(nng_http *conn, void *arg, nng_aio *aio)
+{
+	nng_http_server *srv = arg;
+
+	if (strcmp(nng_http_get_uri(conn), "/ok") == 0) {
+		const char *body = "hello\n";
+		nng_err     rv;
+
+		if (((rv = nng_http_set_header(
+		          conn, "Content-Type", "text/plain")) != NNG_OK) ||
+		    ((rv = nng_http_copy_body(conn, body, strlen(body))) !=
+		        NNG_OK)) {
+			nng_aio_finish(aio, rv);
+			return;
+		}
+		nng_http_set_status(conn, NNG_HTTP_STATUS_OK, NULL);
+		nng_aio_finish(aio, NNG_OK);
+		return;
+	}
+	nng_http_set_status(conn, NNG_HTTP_STATUS_NOT_FOUND, NULL);
+	nng_aio_finish(aio, nng_http_server_error(srv, conn));
+}
+
 void
 test_server_error_page(void)
 {
@@ -1508,6 +1532,88 @@ clean_directory(struct serve_directory *sd)
 	free(sd->file3);
 	free(sd->subdir1);
 	free(sd->subdir2);
+}
+
+static void
+test_server_keepalive_after_error(void)
+{
+	struct server_test     st;
+	struct serve_directory sd;
+	nng_http_handler      *h;
+	void                  *data;
+	size_t                 size;
+	uint16_t               stat;
+	char                  *ctype;
+	const char            *ok_body = "hello\n";
+
+	NUTS_CASE("Handler error via nng_http_server_error");
+	server_setup(&st, NULL);
+	NUTS_PASS(nng_http_handler_alloc(&h, "/", http_err_or_ok));
+	nng_http_handler_set_tree(h);
+	nng_http_handler_set_data(h, st.s, NULL);
+	NUTS_PASS(nng_http_server_add_handler(st.s, h));
+
+	NUTS_PASS(nng_http_set_uri(st.conn, "/missing", NULL));
+	NUTS_PASS(httpget(&st, &data, &size, &stat, &ctype));
+	NUTS_TRUE(stat == NNG_HTTP_STATUS_NOT_FOUND);
+	nng_strfree(ctype);
+	nng_free(data, size);
+
+	nng_http_reset(st.conn);
+	NUTS_PASS(nng_http_set_uri(st.conn, "/ok", NULL));
+	NUTS_PASS(httpget(&st, &data, &size, &stat, &ctype));
+	NUTS_TRUE(stat == NNG_HTTP_STATUS_OK);
+	NUTS_MATCH(ctype, "text/plain");
+	NUTS_TRUE(size == strlen(ok_body));
+	NUTS_TRUE(memcmp(data, ok_body, size) == 0);
+	nng_strfree(ctype);
+	nng_free(data, size);
+	server_free(&st);
+
+	NUTS_CASE("Server-generated 404");
+	NUTS_PASS(nng_http_handler_alloc_static(
+	    &h, "/ok", ok_body, strlen(ok_body), "text/plain"));
+	server_setup(&st, h);
+
+	NUTS_PASS(nng_http_set_uri(st.conn, "/missing", NULL));
+	NUTS_PASS(httpget(&st, &data, &size, &stat, &ctype));
+	NUTS_TRUE(stat == NNG_HTTP_STATUS_NOT_FOUND);
+	nng_strfree(ctype);
+	nng_free(data, size);
+
+	nng_http_reset(st.conn);
+	NUTS_PASS(nng_http_set_uri(st.conn, "/ok", NULL));
+	NUTS_PASS(httpget(&st, &data, &size, &stat, &ctype));
+	NUTS_TRUE(stat == NNG_HTTP_STATUS_OK);
+	NUTS_MATCH(ctype, "text/plain");
+	NUTS_TRUE(size == strlen(ok_body));
+	NUTS_TRUE(memcmp(data, ok_body, size) == 0);
+	nng_strfree(ctype);
+	nng_free(data, size);
+	server_free(&st);
+
+	NUTS_CASE("Directory handler 404");
+	setup_directory(&sd);
+	NUTS_PASS(nng_http_handler_alloc_directory(&h, "/", sd.workdir));
+	server_setup(&st, h);
+
+	NUTS_PASS(nng_http_set_uri(st.conn, "/missing.txt", NULL));
+	NUTS_PASS(httpget(&st, &data, &size, &stat, &ctype));
+	NUTS_TRUE(stat == NNG_HTTP_STATUS_NOT_FOUND);
+	nng_strfree(ctype);
+	nng_free(data, size);
+
+	nng_http_reset(st.conn);
+	NUTS_PASS(nng_http_set_uri(st.conn, "/file.txt", NULL));
+	NUTS_PASS(httpget(&st, &data, &size, &stat, &ctype));
+	NUTS_TRUE(stat == NNG_HTTP_STATUS_OK);
+	NUTS_MATCH(ctype, "text/plain");
+	NUTS_TRUE(size == strlen(doc2));
+	NUTS_TRUE(memcmp(data, doc2, size) == 0);
+	nng_strfree(ctype);
+	nng_free(data, size);
+	server_free(&st);
+	clean_directory(&sd);
 }
 
 void
@@ -1796,6 +1902,7 @@ NUTS_TESTS = {
 	{ "server post echo tree", test_server_post_echo_tree },
 	{ "server address checks", test_server_addrs_handler },
 	{ "server error page", test_server_error_page },
+	{ "server keepalive after error", test_server_keepalive_after_error },
 	{ "server multiple trees", test_server_multiple_trees },
 	{ "server serve directory", test_serve_directory },
 	{ "server directory bad request target",
