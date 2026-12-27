@@ -1054,6 +1054,44 @@ test_req_stats(void)
 #endif
 }
 
+static void
+test_req_send_timeout_pending_recv(void)
+{
+	nng_socket req;
+	nng_aio   *aio[2];
+	nng_msg   *msg;
+
+	// A send that is still queued (no peer) can time out while a
+	// receive is outstanding on the same socket.  The canceled send
+	// ends the exchange, so the pending receive is canceled too --
+	// this used to trip an assertion in req0_ctx_cancel_send.
+	NUTS_PASS(nng_req0_open(&req));
+	NUTS_PASS(nng_aio_alloc(&aio[0], NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&aio[1], NULL, NULL));
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+
+	nng_aio_set_timeout(aio[0], 50);
+	nng_aio_set_msg(aio[0], msg);
+	nng_socket_send(req, aio[0]);
+	nng_socket_recv(req, aio[1]);
+
+	nng_aio_wait(aio[0]);
+	nng_aio_wait(aio[1]);
+
+	NUTS_FAIL(nng_aio_result(aio[0]), NNG_ETIMEDOUT);
+	NUTS_FAIL(nng_aio_result(aio[1]), NNG_ECANCELED);
+
+	// The message comes back to the caller with the failed send.
+	msg = nng_aio_get_msg(aio[0]);
+	NUTS_TRUE(msg != NULL);
+	NUTS_TRUE(nng_msg_len(msg) == 0);
+	nng_msg_free(msg);
+
+	nng_aio_free(aio[0]);
+	nng_aio_free(aio[1]);
+	NUTS_CLOSE(req);
+}
+
 NUTS_TESTS = {
 	{ "req stats", test_req_stats },
 	{ "req identity", test_req_identity },
@@ -1080,6 +1118,7 @@ NUTS_TESTS = {
 	{ "req context send abort", test_req_ctx_send_abort },
 	{ "req context send twice", test_req_ctx_send_twice },
 	{ "req context send recv abort", test_req_ctx_send_recv_abort },
+	{ "req send timeout pending recv", test_req_send_timeout_pending_recv },
 	{ "req context recv close socket", test_req_ctx_recv_close_socket },
 	{ "req context recv nonblock", test_req_ctx_recv_nonblock },
 	{ "req context send nonblock", test_req_ctx_send_nonblock },
