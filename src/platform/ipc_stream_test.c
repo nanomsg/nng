@@ -13,6 +13,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 #include <nng/nng.h>
 
@@ -445,11 +451,181 @@ test_ipc_stream_iov_exceeds_int_max(void)
 #endif
 }
 
+#ifdef NNG_PLATFORM_POSIX
+// Non-blocking AF_UNIX stream socket.  SOCK_NONBLOCK is not available
+// on every POSIX system (for example macOS), so set it with fcntl().
+static int
+nb_unix_socket(void)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd >= 0) {
+		int fl = fcntl(fd, F_GETFL, 0);
+		if ((fl < 0) || (fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0)) {
+			close(fd);
+			return -1;
+		}
+	}
+	return fd;
+}
+
+#endif
+
+// Regression test for a dial whose first connect() returns EAGAIN because
+// the listen backlog is full.  The dial must complete once the backlog drains.
+static void
+test_ipc_dial_backlog_full(void)
+{
+#ifdef NNG_PLATFORM_POSIX
+	nng_stream_dialer   *d = NULL;
+	nng_stream_listener *l = NULL;
+	char                *url;
+	nng_aio             *daio = NULL;
+	nng_aio             *laio = NULL;
+	nng_stream          *c    = NULL;
+	struct sockaddr_un   sa;
+	int                  fds[1024];
+	int                  nfds = 0;
+
+	NUTS_ADDR(url, "ipc");
+	NUTS_PASS(nng_aio_alloc(&daio, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&laio, NULL, NULL));
+
+	NUTS_PASS(nng_stream_listener_alloc(&l, url));
+	NUTS_PASS(nng_stream_listener_listen(l));
+
+	// Fill the kernel accept queue with raw non-blocking connects until
+	// the next connect() would not complete at once.
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	NUTS_TRUE(strlen(url + strlen("ipc://")) < sizeof(sa.sun_path));
+	strcpy(sa.sun_path, url + strlen("ipc://"));
+	while (nfds < 1024) {
+		int fd = nb_unix_socket();
+		NUTS_TRUE(fd >= 0);
+		if (connect(fd, (struct sockaddr *) &sa, sizeof(sa)) != 0) {
+			close(fd);
+			break;
+		}
+		fds[nfds++] = fd;
+	}
+	NUTS_TRUE(nfds > 0);
+
+	NUTS_PASS(nng_stream_dialer_alloc(&d, url));
+	nng_aio_set_timeout(daio, 3000);
+	nng_stream_dialer_dial(d, daio);
+
+	// Drain the backlog after a short delay, so the pending connect can
+	// complete.  Accept until nothing is queued any more.
+	nng_msleep(300);
+	nng_aio_set_timeout(laio, 20);
+	for (;;) {
+		nng_stream_listener_accept(l, laio);
+		nng_aio_wait(laio);
+		if (nng_aio_result(laio) != 0) {
+			break;
+		}
+		c = nng_aio_get_output(laio, 0);
+		nng_stream_close(c);
+		nng_stream_free(c);
+	}
+
+	nng_aio_wait(daio);
+	NUTS_PASS(nng_aio_result(daio));
+	c = nng_aio_get_output(daio, 0);
+	NUTS_TRUE(c != NULL);
+	nng_stream_close(c);
+	nng_stream_free(c);
+
+	for (int i = 0; i < nfds; i++) {
+		close(fds[i]);
+	}
+	nng_aio_free(daio);
+	nng_aio_free(laio);
+	nng_stream_dialer_free(d);
+	nng_stream_listener_free(l);
+#else
+	NUTS_SKIP("Not POSIX");
+#endif
+}
+
+static void
+test_ipc_dial_close_pending(void)
+{
+#ifdef NNG_PLATFORM_POSIX
+	// Stress: close a dialer while its dial is pending on a full backlog,
+	// while the backlog is draining so the poll callback can fire.
+	for (int iter = 0; iter < 50; iter++) {
+		nng_stream_dialer   *d = NULL;
+		nng_stream_listener *l = NULL;
+		char                *url;
+		nng_aio             *daio = NULL;
+		nng_aio             *laio = NULL;
+		nng_stream          *c    = NULL;
+		struct sockaddr_un   sa;
+		int                  fds[1024];
+		int                  nfds = 0;
+
+		NUTS_ADDR(url, "ipc");
+		NUTS_PASS(nng_aio_alloc(&daio, NULL, NULL));
+		NUTS_PASS(nng_aio_alloc(&laio, NULL, NULL));
+		NUTS_PASS(nng_stream_listener_alloc(&l, url));
+		NUTS_PASS(nng_stream_listener_listen(l));
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sun_family = AF_UNIX;
+		strcpy(sa.sun_path, url + strlen("ipc://"));
+		while (nfds < 1024) {
+			int fd = nb_unix_socket();
+			NUTS_TRUE(fd >= 0);
+			if (connect(fd, (struct sockaddr *) &sa, sizeof(sa)) != 0) {
+				close(fd);
+				break;
+			}
+			fds[nfds++] = fd;
+		}
+
+		NUTS_PASS(nng_stream_dialer_alloc(&d, url));
+		nng_aio_set_timeout(daio, 3000);
+		nng_stream_dialer_dial(d, daio);
+
+		// Free one slot so the pending dial becomes writable.
+		nng_aio_set_timeout(laio, 1000);
+		nng_stream_listener_accept(l, laio);
+		nng_aio_wait(laio);
+		if (nng_aio_result(laio) == 0) {
+			c = nng_aio_get_output(laio, 0);
+			nng_stream_close(c);
+			nng_stream_free(c);
+		}
+
+		// Close the dialer while the dial may still be pending.
+		nng_stream_dialer_free(d);
+		nng_aio_wait(daio);
+		c = nng_aio_get_output(daio, 0);
+		if (nng_aio_result(daio) == 0 && c != NULL) {
+			nng_stream_close(c);
+			nng_stream_free(c);
+		}
+
+		for (int i = 0; i < nfds; i++) {
+			close(fds[i]);
+		}
+		nng_aio_free(daio);
+		nng_aio_free(laio);
+		nng_stream_listener_free(l);
+	}
+#else
+	NUTS_SKIP("Not POSIX");
+#endif
+}
+
 NUTS_TESTS = {
 	{ "ipc stream", test_ipc_stream },
 	{ "unix stream", test_unix_stream },
 	{ "winpipe stream", test_winpipe_stream },
 	{ "ipc no connect", test_ipc_no_connect },
+	{ "ipc dial backlog full", test_ipc_dial_backlog_full },
+	{ "ipc dial close pending", test_ipc_dial_close_pending },
 	{ "ipc socket activation", test_ipc_listen_activation },
 	{ "ipc socket activation busy", test_ipc_listen_activation_busy },
 	{ "ipc socket activation closed", test_ipc_listen_activation_closed },
