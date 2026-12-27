@@ -14,6 +14,63 @@
 
 #include "../../testing/nuts.h"
 
+typedef struct {
+	nng_mtx *lock;
+	nng_cv  *cv;
+	nng_aio *aio;
+	bool     done;
+} tls_stalled_bio;
+
+static void
+tls_stalled_cancel(nng_aio *aio, void *arg, nng_err rv)
+{
+	(void) arg;
+	nni_aio_finish_error(aio, rv);
+}
+
+static void
+tls_stalled_send(void *arg, nng_aio *aio)
+{
+	(void) arg;
+	nni_aio_reset(aio);
+	if (nni_aio_start(aio, tls_stalled_cancel, NULL)) {
+		nni_aio_finish(aio, NNG_OK, nni_aio_iov_count(aio));
+	}
+}
+
+static void
+tls_stalled_recv(void *arg, nng_aio *aio)
+{
+	(void) arg;
+	nni_aio_reset(aio);
+	(void) nni_aio_start(aio, tls_stalled_cancel, NULL);
+}
+
+static void
+tls_stalled_noop(void *arg)
+{
+	(void) arg;
+}
+
+static void
+tls_stalled_done(void *arg)
+{
+	tls_stalled_bio *bio = arg;
+
+	nng_mtx_lock(bio->lock);
+	bio->done = true;
+	nng_cv_wake(bio->cv);
+	nng_mtx_unlock(bio->lock);
+}
+
+static const nni_tls_bio_ops tls_stalled_ops = {
+	.bio_send  = tls_stalled_send,
+	.bio_recv  = tls_stalled_recv,
+	.bio_stop  = tls_stalled_noop,
+	.bio_close = tls_stalled_noop,
+	.bio_free  = tls_stalled_noop,
+};
+
 static void
 test_tls_close_idle_bio(void)
 {
@@ -565,6 +622,74 @@ test_tls_conn_refused(void)
 	nng_aio_free(aio);
 	nng_stream_dialer_stop(dialer);
 	nng_stream_dialer_free(dialer);
+}
+
+void
+test_tls_cancel_stalled_handshake(void)
+{
+	tls_stalled_bio bio = { 0 };
+	nng_tls_config *cfg;
+	nni_tls_conn   *conn;
+	nng_sockaddr    sa = { 0 };
+	char            byte = 'x';
+	nng_iov         iov = { .iov_buf = &byte, .iov_len = 1 };
+	size_t          size;
+	nng_time        deadline;
+	bool            ready     = false;
+	bool            completed = false;
+	nng_err         result;
+
+	NUTS_PASS(nng_mtx_alloc(&bio.lock));
+	NUTS_PASS(nng_cv_alloc(&bio.cv, bio.lock));
+	NUTS_PASS(nng_tls_config_alloc(&cfg, NNG_TLS_MODE_CLIENT));
+	size = sizeof(*conn) + nni_tls_engine_conn_size();
+	NUTS_ASSERT((conn = nni_zalloc(size)) != NULL);
+	NUTS_PASS(nni_tls_init(conn, cfg, false));
+	sa.s_in.sa_family = NNG_AF_INET;
+	NUTS_PASS(nni_tls_start(conn, &tls_stalled_ops, &bio, &sa));
+	NUTS_PASS(nng_aio_alloc(&bio.aio, tls_stalled_done, &bio));
+	NUTS_PASS(nng_aio_set_iov(bio.aio, 1, &iov));
+
+	nni_tls_send(conn, bio.aio);
+	// Cancel only after the ClientHello send drains and the handshake receive
+	// remains pending; cancelling earlier takes the bio_send path instead.
+	deadline = nng_clock() + 2000;
+	for (;;) {
+		nni_mtx_lock(&conn->bio_lock);
+		ready = conn->bio_recv_pend && !conn->bio_send_active &&
+		    (conn->bio_send_len == 0);
+		nni_mtx_unlock(&conn->bio_lock);
+		if (ready || (nng_clock() >= deadline)) {
+			break;
+		}
+		nng_msleep(1);
+	}
+
+	if (ready) {
+		nng_aio_cancel(bio.aio);
+		deadline = nng_clock() + 2000;
+		nng_mtx_lock(bio.lock);
+		while (!bio.done && (nng_cv_until(bio.cv, deadline) == 0)) {
+		}
+		completed = bio.done;
+		nng_mtx_unlock(bio.lock);
+	}
+	if (!completed) {
+		nni_tls_close(conn);
+	}
+	nng_aio_wait(bio.aio);
+	result = nng_aio_result(bio.aio);
+
+	nng_aio_free(bio.aio);
+	nni_tls_fini(conn);
+	nni_free(conn, size);
+	nng_tls_config_free(cfg);
+	nng_cv_free(bio.cv);
+	nng_mtx_free(bio.lock);
+
+	NUTS_TRUE(ready);
+	NUTS_TRUE(completed);
+	NUTS_FAIL(result, NNG_ECANCELED);
 }
 
 void
@@ -1322,6 +1447,7 @@ TEST_LIST = {
 	{ "tls groups PSK mismatch", test_tls_groups_psk_mismatch },
 	{ "tls config single identity", test_tls_config_single_identity },
 	{ "tls conn refused", test_tls_conn_refused },
+	{ "tls cancel stalled handshake", test_tls_cancel_stalled_handshake },
 	{ "tls large message", test_tls_large_message },
 	{ "tls ecdsa", test_tls_ecdsa },
 	{ "tls null server name", test_tls_null_server_name },
