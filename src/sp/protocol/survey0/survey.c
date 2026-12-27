@@ -174,11 +174,10 @@ surv0_ctx_cancel(nni_aio *aio, void *arg, nng_err rv)
 static void
 surv0_ctx_recv(void *arg, nni_aio *aio)
 {
-	surv0_ctx   *ctx  = arg;
-	surv0_sock  *sock = ctx->sock;
-	nni_msg     *msg;
-	nni_time     now;
-	nni_duration timeout;
+	surv0_ctx  *ctx  = arg;
+	surv0_sock *sock = ctx->sock;
+	nni_msg    *msg;
+	nni_time    now;
 
 	now = nni_clock();
 
@@ -189,14 +188,9 @@ surv0_ctx_recv(void *arg, nni_aio *aio)
 		return;
 	}
 
-	timeout = nni_aio_get_timeout(aio);
-	if ((timeout < 1) || ((now + timeout) > ctx->expire)) {
-		// limit the timeout to the survey time
-		nni_aio_set_expire(aio, ctx->expire);
-	}
-
 again:
 	if (nni_lmq_get(&ctx->recv_lmq, &msg) != 0) {
+		nni_aio_limit_expire(aio, ctx->expire);
 		if (!nni_aio_start(aio, &surv0_ctx_cancel, ctx)) {
 			nni_mtx_unlock(&sock->mtx);
 			return;
@@ -270,7 +264,9 @@ surv0_ctx_send(void *arg, nni_aio *aio)
 
 	// save the survey time, so we know the maximum timeout to use when
 	// waiting for receive
-	ctx->expire = nni_clock() + survey_time;
+	ctx->expire = survey_time == NNG_DURATION_INFINITE
+	    ? NNI_TIME_NEVER
+	    : nni_clock() + survey_time;
 
 	nni_mtx_unlock(&sock->mtx);
 	nni_msg_free(msg);

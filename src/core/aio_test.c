@@ -725,6 +725,42 @@ test_aio_scatter_gather_too_many(void)
 	nng_aio_free(aio);
 }
 
+void
+test_expire_reuse(void)
+{
+	nng_socket s1;
+	nng_socket s2;
+	nng_aio   *a;
+	nng_msg   *m;
+
+	NUTS_PASS(nng_pair1_open(&s1));
+	NUTS_PASS(nng_pair1_open(&s2));
+	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_MARRY(s1, s2);
+	NUTS_PASS(nng_aio_alloc(&a, NULL, NULL));
+
+	nng_aio_set_timeout(a, 1000);
+	nng_aio_set_expire(a, nng_clock());
+	nng_socket_recv(s1, a);
+	nng_aio_wait(a);
+	NUTS_FAIL(nng_aio_result(a), NNG_ETIMEDOUT);
+
+	// Reusing the aio must not keep the stale expiration from the
+	// synchronous timeout above.
+	nng_socket_recv(s1, a);
+	NUTS_SEND(s2, "hello");
+	nng_aio_wait(a);
+	NUTS_PASS(nng_aio_result(a));
+	m = nng_aio_get_msg(a);
+	NUTS_TRUE(m != NULL);
+	NUTS_MATCH(nng_msg_body(m), "hello");
+	nng_msg_free(m);
+
+	nng_aio_free(a);
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s2);
+}
+
 NUTS_TESTS = {
 	{ "sleep", test_sleep },
 	{ "sleep timeout", test_sleep_timeout },
@@ -753,5 +789,6 @@ NUTS_TESTS = {
 	{ "aio sleep reset finish stop race",
 	    test_aio_sleep_reset_finish_stop_race },
 	{ "scatter gather too many", test_aio_scatter_gather_too_many },
+	{ "expire reuse", test_expire_reuse },
 	{ NULL, NULL },
 };

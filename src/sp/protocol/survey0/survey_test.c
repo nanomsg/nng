@@ -693,6 +693,128 @@ test_survey_send_drop_stats(void)
 	NUTS_CLOSE(resp);
 }
 
+static void
+test_surv_recv_nonblock(void)
+{
+	nng_socket surv;
+	nng_socket resp;
+	nng_msg   *msg = NULL;
+	nng_time   start;
+
+	NUTS_PASS(nng_surveyor0_open(&surv));
+	NUTS_PASS(nng_respondent0_open(&resp));
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_SURVEYOR_SURVEYTIME, 1500));
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_SENDTIMEO, 1000));
+
+	NUTS_MARRY(surv, resp);
+
+	NUTS_SEND(surv, "ping");
+	NUTS_RECV(resp, "ping");
+
+	start = nng_clock();
+	NUTS_FAIL(nng_recvmsg(surv, &msg, NNG_FLAG_NONBLOCK), NNG_EAGAIN);
+	NUTS_NULL(msg);
+	NUTS_TRUE((nng_clock() - start) < 500);
+
+	// The non-blocking poll must leave the active survey intact.
+	NUTS_SEND(resp, "pong");
+	NUTS_RECV(surv, "pong");
+
+	NUTS_CLOSE(surv);
+	NUTS_CLOSE(resp);
+}
+
+static void
+test_surv_recv_expire(void)
+{
+	nng_socket surv;
+	nng_socket resp;
+	nng_ctx    ctx1;
+	nng_ctx    ctx2;
+	nng_aio   *aio;
+	nng_msg   *msg;
+	nng_time   start;
+
+	NUTS_PASS(nng_surveyor0_open(&surv));
+	NUTS_PASS(nng_respondent0_open(&resp));
+	NUTS_PASS(nng_ctx_open(&ctx1, surv));
+	NUTS_PASS(nng_ctx_open(&ctx2, surv));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+
+	NUTS_MARRY(surv, resp);
+
+	// Explicit expiration shorter than survey time must be honored.
+	NUTS_PASS(nng_ctx_set_ms(ctx1, NNG_OPT_SURVEYOR_SURVEYTIME, 1500));
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_ctx_send(ctx1, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+
+	start = nng_clock();
+	nng_aio_set_expire(aio, start + 50);
+	nng_ctx_recv(ctx1, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
+	NUTS_TRUE((nng_clock() - start) < 500);
+
+	// Explicit expiration longer than survey time is capped.
+	NUTS_PASS(nng_ctx_set_ms(ctx2, NNG_OPT_SURVEYOR_SURVEYTIME, 50));
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_ctx_send(ctx2, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+
+	start = nng_clock();
+	nng_aio_set_expire(aio, start + 1500);
+	nng_ctx_recv(ctx2, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
+	NUTS_TRUE((nng_clock() - start) < 500);
+
+	NUTS_PASS(nng_ctx_close(ctx1));
+	NUTS_PASS(nng_ctx_close(ctx2));
+	NUTS_CLOSE(surv);
+	NUTS_CLOSE(resp);
+	nng_aio_free(aio);
+}
+
+static void
+test_surv_survey_time_infinite(void)
+{
+	nng_socket   surv;
+	nng_socket   resp;
+	nng_duration d;
+	nng_msg     *msg = NULL;
+
+	NUTS_PASS(nng_surveyor0_open(&surv));
+	NUTS_PASS(nng_respondent0_open(&resp));
+	NUTS_PASS(nng_socket_set_ms(
+	    surv, NNG_OPT_SURVEYOR_SURVEYTIME, NNG_DURATION_INFINITE));
+	NUTS_PASS(nng_socket_get_ms(surv, NNG_OPT_SURVEYOR_SURVEYTIME, &d));
+	NUTS_TRUE(d == NNG_DURATION_INFINITE);
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_SENDTIMEO, 1000));
+
+	NUTS_MARRY(surv, resp);
+
+	NUTS_SEND(surv, "ping");
+	NUTS_RECV(resp, "ping");
+	NUTS_FAIL(nng_recvmsg(surv, &msg, NNG_FLAG_NONBLOCK), NNG_EAGAIN);
+	NUTS_NULL(msg);
+	NUTS_SEND(resp, "pong");
+	NUTS_RECV(surv, "pong");
+
+	NUTS_CLOSE(surv);
+	NUTS_CLOSE(resp);
+}
+
 TEST_LIST = {
 	{ "survey send drop stats", test_survey_send_drop_stats },
 	{ "survey stats", test_survey_stats },
@@ -716,5 +838,8 @@ TEST_LIST = {
 	{ "survey send best effort", test_surv_send_best_effort },
 	{ "survey context multi", test_surv_context_multi },
 	{ "survey validate peer", test_surv_validate_peer },
+	{ "survey recv nonblock", test_surv_recv_nonblock },
+	{ "survey recv expire", test_surv_recv_expire },
+	{ "survey time infinite", test_surv_survey_time_infinite },
 	{ NULL, NULL },
 };
