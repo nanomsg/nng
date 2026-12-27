@@ -306,6 +306,80 @@ test_http_client_transact(void)
 	NUTS_TRUE(srv.requests == 1);
 }
 
+struct http_txn_gate {
+	nng_mtx *mtx;
+	nng_cv  *cv;
+	bool     entered;
+	bool     release;
+};
+
+static void
+http_txn_gate_cb(void *arg)
+{
+	struct http_txn_gate *gate = arg;
+
+	nng_mtx_lock(gate->mtx);
+	if (!gate->entered) {
+		gate->entered = true;
+		nng_cv_wake(gate->cv);
+		while (!gate->release) {
+			nng_cv_wait(gate->cv);
+		}
+	}
+	nng_mtx_unlock(gate->mtx);
+}
+
+static void
+test_http_client_cancel_between_stages(void)
+{
+	static const char *response = "HTTP/1.1 200 OK\r\n"
+	                              "Content-Length: 5\r\n"
+	                              "\r\n"
+	                              "hello";
+	struct scripted_server srv;
+	struct http_txn_gate   gate = { 0 };
+	nng_aio               *aio  = NULL;
+	nng_http_client       *cli  = NULL;
+	nng_http              *conn = NULL;
+	nng_url               *url  = NULL;
+
+	scripted_server_start(&srv, &response, NULL, 1);
+	srv.ignore_send_errors = true;
+	client_connect(srv.url, &url, &aio, &cli, &conn);
+	NUTS_PASS(nng_mtx_alloc(&gate.mtx));
+	NUTS_PASS(nng_cv_alloc(&gate.cv, gate.mtx));
+
+	// Cancellation must arrive after the request send completes, but before
+	// its callback starts receiving the response.
+	nni_http_test_txn_hook(http_txn_gate_cb, &gate);
+	NUTS_PASS(nng_http_set_uri(conn, "/", NULL));
+	nng_http_transact(conn, aio);
+
+	nng_mtx_lock(gate.mtx);
+	while (!gate.entered) {
+		nng_cv_wait(gate.cv);
+	}
+	nng_mtx_unlock(gate.mtx);
+	NUTS_TRUE(nng_aio_busy(aio));
+	nng_aio_cancel(aio);
+
+	nng_mtx_lock(gate.mtx);
+	gate.release = true;
+	nng_cv_wake(gate.cv);
+	nng_mtx_unlock(gate.mtx);
+
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	nni_http_test_txn_hook(NULL, NULL);
+
+	nng_cv_free(gate.cv);
+	nng_mtx_free(gate.mtx);
+	client_free(url, aio, cli, conn);
+	scripted_server_stop(&srv);
+	NUTS_PASS(srv.rv);
+	NUTS_TRUE(srv.requests == 1);
+}
+
 static void
 test_http_client_hijack_stream(void)
 {
@@ -820,6 +894,8 @@ NUTS_TESTS = {
 	{ "http client request response", test_http_client_request_response },
 	{ "http client hijack stream", test_http_client_hijack_stream },
 	{ "http client transact", test_http_client_transact },
+	{ "http client cancel between stages",
+	    test_http_client_cancel_between_stages },
 	{ "http client invalid content length",
 	    test_http_client_invalid_content_length },
 	{ "http client content length ows",

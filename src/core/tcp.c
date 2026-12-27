@@ -17,6 +17,12 @@
 #include "tcp.h"
 #include "url.h"
 
+typedef enum {
+	TCP_AIO_IDLE,
+	TCP_AIO_PENDING,
+	TCP_AIO_CANCELED
+} tcp_aio_state;
+
 typedef struct {
 	nng_stream_dialer ops;
 	char              host[256];
@@ -28,6 +34,8 @@ typedef struct {
 	nni_aio           resaio; // resolver aio
 	nni_aio           conaio; // platform connection aio
 	nni_list          conaios;
+	tcp_aio_state     res_state;
+	tcp_aio_state     con_state;
 	nni_mtx           mtx;
 	nni_resolv_item   resolv;
 } tcp_dialer;
@@ -43,6 +51,12 @@ tcp_dial_cancel(nni_aio *aio, void *arg, nng_err rv)
 		nni_aio_finish_error(aio, rv);
 
 		if (nni_list_empty(&d->conaios)) {
+			if (d->res_state == TCP_AIO_PENDING) {
+				d->res_state = TCP_AIO_CANCELED;
+			}
+			if (d->con_state == TCP_AIO_PENDING) {
+				d->con_state = TCP_AIO_CANCELED;
+			}
 			nni_aio_abort(&d->conaio, NNG_ECANCELED);
 			nni_aio_abort(&d->resaio, NNG_ECANCELED);
 		}
@@ -53,7 +67,9 @@ tcp_dial_cancel(nni_aio *aio, void *arg, nng_err rv)
 static void
 tcp_dial_start_next(tcp_dialer *d)
 {
-	if (nni_list_empty(&d->conaios)) {
+	if (nni_list_empty(&d->conaios) ||
+	    d->res_state == TCP_AIO_CANCELED ||
+	    d->con_state == TCP_AIO_CANCELED) {
 		return;
 	}
 	memset(&d->resolv, 0, sizeof(d->resolv));
@@ -63,6 +79,7 @@ tcp_dial_start_next(tcp_dialer *d)
 	d->resolv.ri_port    = d->port;
 	d->resolv.ri_sa      = &d->sa;
 
+	d->res_state = TCP_AIO_PENDING;
 	nni_resolv(&d->resolv, &d->resaio);
 }
 
@@ -72,13 +89,20 @@ tcp_dial_res_cb(void *arg)
 	tcp_dialer *d = arg;
 	nni_aio    *aio;
 	nng_err     rv;
+	bool        canceled;
 
 	nni_mtx_lock(&d->mtx);
-	if (d->closed || ((aio = nni_list_first(&d->conaios)) == NULL)) {
-		// ignore this.
-		while ((aio = nni_list_first(&d->conaios)) != NULL) {
-			nni_list_remove(&d->conaios, aio);
-			nni_aio_finish_error(aio, NNG_ECLOSED);
+	canceled     = d->res_state == TCP_AIO_CANCELED;
+	d->res_state = TCP_AIO_IDLE;
+	if (d->closed || canceled ||
+	    ((aio = nni_list_first(&d->conaios)) == NULL)) {
+		if (d->closed) {
+			while ((aio = nni_list_first(&d->conaios)) != NULL) {
+				nni_list_remove(&d->conaios, aio);
+				nni_aio_finish_error(aio, NNG_ECLOSED);
+			}
+		} else if (canceled) {
+			tcp_dial_start_next(d);
 		}
 		nni_mtx_unlock(&d->mtx);
 		return;
@@ -92,6 +116,7 @@ tcp_dial_res_cb(void *arg)
 		tcp_dial_start_next(d);
 
 	} else {
+		d->con_state = TCP_AIO_PENDING;
 		nni_tcp_dial(d->d, &d->sa, &d->conaio);
 	}
 
@@ -104,16 +129,23 @@ tcp_dial_con_cb(void *arg)
 	tcp_dialer *d = arg;
 	nng_aio    *aio;
 	nng_err     rv;
+	bool        canceled;
 
 	nni_mtx_lock(&d->mtx);
-	rv = nni_aio_result(&d->conaio);
-	if ((d->closed) || ((aio = nni_list_first(&d->conaios)) == NULL)) {
+	rv           = nni_aio_result(&d->conaio);
+	canceled     = d->con_state == TCP_AIO_CANCELED;
+	d->con_state = TCP_AIO_IDLE;
+	if ((d->closed) || canceled ||
+	    ((aio = nni_list_first(&d->conaios)) == NULL)) {
 		if (rv == NNG_OK) {
 			// Make sure we discard the underlying connection.
 			nng_stream_close(nni_aio_get_output(&d->conaio, 0));
 			nng_stream_stop(nni_aio_get_output(&d->conaio, 0));
 			nng_stream_free(nni_aio_get_output(&d->conaio, 0));
 			nni_aio_set_output(&d->conaio, 0, NULL);
+		}
+		if (canceled && !d->closed) {
+			tcp_dial_start_next(d);
 		}
 		nni_mtx_unlock(&d->mtx);
 		return;

@@ -337,7 +337,7 @@ nni_aio_reset(nni_aio *aio)
 {
 	aio->a_result           = NNG_OK;
 	aio->a_count            = 0;
-	aio->a_abort            = false;
+	aio->a_abort            = NNG_OK;
 	aio->a_expire_ok        = false;
 	aio->a_sleep            = false;
 	aio->a_skipped_callback = NULL;
@@ -402,12 +402,12 @@ nni_aio_start_impl(
 		nni_task_dispatch(&aio->a_task);
 		return (false);
 	}
-	if (aio->a_abort) {
+	if (aio->a_abort != NNG_OK) {
+		aio->a_result    = aio->a_abort;
 		aio->a_sleep     = false;
-		aio->a_abort     = false;
+		aio->a_abort     = NNG_OK;
 		aio->a_expire_ok = false;
 		aio->a_count     = 0;
-		NNI_ASSERT(aio->a_result != NNG_OK);
 		nni_mtx_unlock(&eq->eq_mtx);
 		nni_task_dispatch(&aio->a_task);
 		return (false);
@@ -468,8 +468,7 @@ nni_aio_abort(nni_aio *aio, nng_err rv)
 		if (fn == NULL) {
 			// We haven't been scheduled yet,
 			// so make sure that schedule will abort.
-			aio->a_abort  = true;
-			aio->a_result = rv;
+			aio->a_abort = rv;
 		}
 		nni_mtx_unlock(&eq->eq_mtx);
 

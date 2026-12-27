@@ -21,6 +21,18 @@
 
 static nni_mtx http_txn_lk = NNI_MTX_INITIALIZER;
 
+#ifdef NNG_TEST_LIB
+static nni_cb  http_txn_test_hook;
+static void   *http_txn_test_arg;
+
+void
+nni_http_test_txn_hook(nni_cb cb, void *arg)
+{
+	http_txn_test_hook = cb;
+	http_txn_test_arg  = arg;
+}
+#endif
+
 struct nng_http_client {
 	nni_list           aios;
 	nni_mtx            mtx;
@@ -250,6 +262,7 @@ typedef struct http_txn {
 	nni_http_res    *res;
 	nni_http_chunks *chunks;
 	http_txn_state   state;
+	nng_err          err;
 	nni_reap_node    reap;
 } http_txn;
 
@@ -337,8 +350,18 @@ http_txn_cb(void *arg)
 	size_t          sz;
 	nni_http_chunk *chunk = NULL;
 
+#ifdef NNG_TEST_LIB
+	// The hook precedes http_txn_lk so the test can cancel the outer AIO.
+	if (http_txn_test_hook != NULL) {
+		http_txn_test_hook(http_txn_test_arg);
+	}
+#endif
+
 	nni_mtx_lock(&http_txn_lk);
-	if ((rv = nni_aio_result(&txn->aio)) != NNG_OK) {
+	if ((rv = nni_aio_result(&txn->aio)) == NNG_OK) {
+		rv = txn->err;
+	}
+	if (rv != NNG_OK) {
 		http_txn_finish_aios(txn, rv);
 		nni_mtx_unlock(&http_txn_lk);
 		http_txn_fini(txn);
@@ -453,6 +476,7 @@ http_txn_cancel(nni_aio *aio, void *arg, nng_err rv)
 	http_txn *txn = arg;
 	nni_mtx_lock(&http_txn_lk);
 	if (nni_aio_list_active(aio)) {
+		txn->err = rv;
 		nni_aio_abort(&txn->aio, rv);
 	}
 	nni_mtx_unlock(&http_txn_lk);
