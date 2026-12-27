@@ -709,9 +709,17 @@ req0_ctx_cancel_send(nni_aio *aio, void *arg, nng_err rv)
 
 	nni_mtx_lock(&s->mtx);
 	if (ctx->send_aio == aio) {
-		// There should not be a pending reply, because we canceled
-		// it while we were waiting.
-		NNI_ASSERT(ctx->recv_aio == NULL);
+		nni_aio *raio;
+
+		// A receive may be outstanding while the send is still
+		// queued, because req0_ctx_recv admits a receive as soon as
+		// the request message is held.  Abort it here, the same way
+		// that req0_ctx_cancel_recv aborts a queued send; a canceled
+		// send ends the whole exchange.
+		if ((raio = ctx->recv_aio) != NULL) {
+			ctx->recv_aio = NULL;
+			nni_aio_finish_error(raio, NNG_ECANCELED);
+		}
 		ctx->send_aio = NULL;
 		// Restore the message back to the aio.
 		nni_aio_set_msg(aio, ctx->req_msg);
