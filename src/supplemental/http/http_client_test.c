@@ -816,6 +816,37 @@ test_http_client_content_length_ows(void)
 	scripted_server_stop(&srv);
 }
 
+static void
+test_http_client_host_header(void)
+{
+	struct {
+		const char *raw;
+		const char *host;
+	} cases[] = {
+		{ "http://127.0.0.1", "127.0.0.1" },
+		{ "http://127.0.0.1:8080", "127.0.0.1:8080" },
+		{ "http4://127.0.0.1", "127.0.0.1" },
+		{ "http4://127.0.0.1:8080", "127.0.0.1:8080" },
+		{ "http://[::1]", "[::1]" },
+		{ "http://[::1]:8080", "[::1]:8080" },
+#ifdef NNG_ENABLE_IPV6
+		{ "http6://[::1]", "[::1]" },
+		{ "http6://[::1]:8080", "[::1]:8080" },
+#endif
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		nng_url         *url = NULL;
+		nni_http_client *cli = NULL;
+
+		NUTS_PASS(nng_url_parse(&url, cases[i].raw));
+		NUTS_PASS(nni_http_client_init(&cli, url));
+		NUTS_MATCH(nni_http_client_host(cli), cases[i].host);
+		nni_http_client_fini(cli);
+		nng_url_free(url);
+	}
+}
+
 NUTS_TESTS = {
 	{ "http client request response", test_http_client_request_response },
 	{ "http client hijack stream", test_http_client_hijack_stream },
@@ -824,6 +855,7 @@ NUTS_TESTS = {
 	    test_http_client_invalid_content_length },
 	{ "http client content length ows",
 	    test_http_client_content_length_ows },
+	{ "http client host header", test_http_client_host_header },
 	{ "http client reuse", test_http_client_reuse },
 	{ "http client timeout", test_http_client_timeout },
 	{ "http client chunked", test_http_client_chunked },

@@ -137,7 +137,14 @@ nni_http_client_init(nni_http_client **cp, const nng_url *url)
 	if (strcmp(url->u_scheme, "http+unix") == 0) {
 		snprintf(c->host, sizeof(c->host), "localhost");
 	} else if (nni_url_default_port(url->u_scheme) == url->u_port) {
-		snprintf(c->host, sizeof(c->host), "%s", url->u_hostname);
+		if (strchr(url->u_hostname, ':') != NULL) {
+			// IPv6 address, needs [wrapping]
+			snprintf(
+			    c->host, sizeof(c->host), "[%s]", url->u_hostname);
+		} else {
+			snprintf(
+			    c->host, sizeof(c->host), "%s", url->u_hostname);
+		}
 	} else if (strchr(url->u_hostname, ':') != NULL) {
 		// IPv6 address, needs [wrapping]
 		snprintf(c->host, sizeof(c->host), "[%s]:%d", url->u_hostname,
@@ -171,6 +178,12 @@ nni_http_client_init(nni_http_client **cp, const nng_url *url)
 
 	*cp = c;
 	return (NNG_OK);
+}
+
+const char *
+nni_http_client_host(const nni_http_client *c)
+{
+	return (c->host);
 }
 
 nng_err
