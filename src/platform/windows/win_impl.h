@@ -101,6 +101,8 @@ extern int  nni_win_resolv_sysinit(nng_init_params *);
 extern void nni_win_resolv_sysfini(void);
 
 extern void nni_win_io_init(nni_win_io *, nni_win_io_cb, void *);
+extern void nni_win_io_init_event(nni_win_io *, nni_win_io_cb, void *);
+extern void nni_win_io_fini(nni_win_io *);
 
 extern int nni_win_io_register(HANDLE);
 
