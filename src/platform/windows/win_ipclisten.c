@@ -336,6 +336,7 @@ ipc_listener_free(void *arg)
 	nni_mtx_unlock(&l->mtx);
 
 	nni_strfree(l->path);
+	nni_win_io_fini(&l->io);
 	nni_mtx_fini(&l->mtx);
 	NNI_FREE_STRUCT(l);
 }
@@ -353,7 +354,7 @@ nni_ipc_listener_alloc(nng_stream_listener **lp, const nng_url *url)
 	if ((l = NNI_ALLOC_STRUCT(l)) == NULL) {
 		return (NNG_ENOMEM);
 	}
-	nni_win_io_init(&l->io, ipc_accept_cb, l);
+	nni_win_io_init_event(&l->io, ipc_accept_cb, l);
 	l->started                       = false;
 	l->closed                        = false;
 	l->f                             = INVALID_HANDLE_VALUE;

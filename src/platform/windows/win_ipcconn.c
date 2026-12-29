@@ -386,6 +386,8 @@ ipc_free(void *arg)
 
 	ipc_stop(c);
 
+	nni_win_io_fini(&c->recv_io);
+	nni_win_io_fini(&c->send_io);
 	nni_cv_fini(&c->cv);
 	nni_mtx_fini(&c->mtx);
 	NNI_FREE_STRUCT(c);
@@ -460,8 +462,8 @@ nni_win_ipc_init(
 	c->stream.s_self_addr = ipc_addr;
 	c->stream.s_peer_addr = ipc_addr;
 
-	nni_win_io_init(&c->recv_io, ipc_recv_cb, c);
-	nni_win_io_init(&c->send_io, ipc_send_cb, c);
+	nni_win_io_init_event(&c->recv_io, ipc_recv_cb, c);
+	nni_win_io_init_event(&c->send_io, ipc_send_cb, c);
 
 	c->f   = p;
 	*connp = (void *) c;

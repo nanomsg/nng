@@ -64,10 +64,31 @@ nni_win_io_init(nni_win_io *io, nni_win_io_cb cb, void *ptr)
 {
 	ZeroMemory(&io->olpd, sizeof(io->olpd));
 
-	io->cb          = cb;
-	io->ptr         = ptr;
-	io->aio         = NULL;
+	io->cb  = cb;
+	io->ptr = ptr;
+	io->aio = NULL;
+}
+
+// Named-pipe I/O (ConnectNamedPipe) requires an event in the OVERLAPPED
+// structure.  Socket I/O must not set hEvent: Windows cancels an overlapped
+// socket operation that carries an event when the issuing thread exits, which
+// can happen when an AIO is started from a short-lived application thread.
+// Neither the completion port handler nor the platform code waits on hEvent,
+// so all other I/O can rely on the completion port alone.
+void
+nni_win_io_init_event(nni_win_io *io, nni_win_io_cb cb, void *ptr)
+{
+	nni_win_io_init(io, cb, ptr);
 	io->olpd.hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+}
+
+void
+nni_win_io_fini(nni_win_io *io)
+{
+	if (io->olpd.hEvent != NULL) {
+		(void) CloseHandle(io->olpd.hEvent);
+		io->olpd.hEvent = NULL;
+	}
 }
 
 int

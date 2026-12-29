@@ -57,5 +57,6 @@ if (NNG_PLATFORM_WINDOWS)
     )
 
     nng_test(win_ipc_sec_test)
+    nng_test(win_io_test)
 
 endif ()
