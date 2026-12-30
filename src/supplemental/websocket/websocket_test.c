@@ -1121,6 +1121,92 @@ test_websocket_send_cancel_cleanup(void)
 	nng_aio_free(send);
 }
 
+typedef struct {
+	nng_mtx *mtx;
+	nng_cv  *cv;
+	int      finishes;
+	bool     paused;
+} dial_reply_cancel;
+
+static void
+dial_reply_cancel_done(void *arg)
+{
+	dial_reply_cancel *state = arg;
+
+	nng_mtx_lock(state->mtx);
+	state->finishes++;
+	nng_cv_wake(state->cv);
+	nng_mtx_unlock(state->mtx);
+}
+
+static void
+dial_reply_cancel_paused(void *arg)
+{
+	dial_reply_cancel *state = arg;
+
+	nng_mtx_lock(state->mtx);
+	state->paused = true;
+	nng_cv_wake(state->cv);
+	nng_mtx_unlock(state->mtx);
+}
+
+static void
+test_websocket_dialer_reply_cancel_once(void)
+{
+	nng_stream_listener *listener;
+	nng_stream_dialer   *dialer;
+	nng_aio             *dial, *wait;
+	dial_reply_cancel    state = { 0 };
+	char                 url[128];
+	int                  port;
+	nng_time             until;
+
+	NUTS_PASS(nng_mtx_alloc(&state.mtx));
+	NUTS_PASS(nng_cv_alloc(&state.cv, state.mtx));
+	NUTS_PASS(nng_stream_listener_alloc(&listener, "ws://127.0.0.1:0"));
+	NUTS_PASS(nng_stream_listener_listen(listener));
+	NUTS_PASS(
+	    nng_stream_listener_get_int(listener, NNG_OPT_BOUND_PORT, &port));
+	(void) snprintf(url, sizeof(url), "ws://127.0.0.1:%d", port);
+
+	NUTS_PASS(nng_stream_dialer_alloc(&dialer, url));
+	NUTS_PASS(nng_aio_alloc(&dial, dial_reply_cancel_done, &state));
+	NUTS_PASS(nng_aio_alloc(&wait, dial_reply_cancel_paused, &state));
+	nng_aio_set_timeout(wait, 5000);
+	nni_ws_test_dialer_http_pause(dialer, wait);
+	nng_stream_dialer_dial(dialer, dial);
+
+	// Wait for the dialer to accept the upgrade reply and pause right
+	// before it hands the stream back to the user.
+	nng_mtx_lock(state.mtx);
+	until = nng_clock() + 5000;
+	while (!state.paused && nng_cv_until(state.cv, until) == NNG_OK) { }
+	NUTS_TRUE(state.paused);
+	nng_mtx_unlock(state.mtx);
+
+	// Canceling here used to race the reply callback and finish the
+	// dial aio twice.
+	nng_aio_cancel(dial);
+	nng_aio_wait(dial);
+	NUTS_FAIL(nng_aio_result(dial), NNG_ECANCELED);
+
+	nni_ws_test_dialer_http_resume(dialer);
+	nng_msleep(20);
+	nni_reap_sys_drain();
+
+	nng_mtx_lock(state.mtx);
+	NUTS_TRUE(state.finishes == 1);
+	nng_mtx_unlock(state.mtx);
+
+	nng_aio_free(dial);
+	nng_aio_free(wait);
+	nng_stream_dialer_free(dialer);
+	nng_stream_listener_free(listener);
+	nni_reap_sys_drain();
+	nng_cv_free(state.cv);
+	nng_mtx_free(state.mtx);
+}
+
 NUTS_TESTS = {
 	{ "websocket stream wildcard", test_websocket_wildcard },
 	{ "websocket conn properties", test_websocket_conn_props },
@@ -1144,5 +1230,7 @@ NUTS_TESTS = {
 	    test_websocket_listener_close_accept },
 	{ "websocket listener unaccepted upgrade",
 	    test_websocket_listener_unaccepted },
+	{ "websocket dialer reply cancel once",
+	    test_websocket_dialer_reply_cancel_once },
 	{ NULL, NULL },
 };
