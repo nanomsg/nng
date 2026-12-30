@@ -1191,7 +1191,8 @@ test_websocket_dialer_reply_cancel_once(void)
 	NUTS_FAIL(nng_aio_result(dial), NNG_ECANCELED);
 
 	nni_ws_test_dialer_http_resume(dialer);
-	nng_msleep(20);
+	nng_stream_dialer_stop(dialer);
+	nng_aio_wait(dial);
 	nni_reap_sys_drain();
 
 	nng_mtx_lock(state.mtx);

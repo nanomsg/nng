@@ -2667,6 +2667,7 @@ ws_conn_cb(void *arg)
 	return;
 
 err:
+	ws->useraio = NULL;
 	nni_aio_finish_error(uaio, rv);
 	nni_mtx_unlock(&ws->mtx);
 	ws_reap(ws);
