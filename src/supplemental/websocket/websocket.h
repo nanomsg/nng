@@ -48,6 +48,8 @@ extern bool    nni_ws_test_listener_has_pending(nng_stream_listener *);
 extern nng_err nni_ws_test_dialer_queue(
     nng_stream_dialer *, nng_stream **, nni_aio *);
 extern void nni_ws_test_dialer_wake(nng_stream_dialer *);
+extern void nni_ws_test_dialer_http_pause(nng_stream_dialer *, nni_aio *);
+extern void nni_ws_test_dialer_http_resume(nng_stream_dialer *);
 #endif
 
 #endif // NNG_SUPPLEMENTAL_WEBSOCKET_WEBSOCKET_H

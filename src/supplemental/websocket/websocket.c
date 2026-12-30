@@ -184,6 +184,8 @@ struct nni_ws_dialer {
 	size_t            recvmax;
 #ifdef NNG_TEST_LIB
 	nni_aio *test_stop_wait;
+	nni_aio *test_http_wait;
+	bool     test_http_paused;
 #endif
 };
 
@@ -1567,7 +1569,9 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 
 	d = ws->dialer;
 	nni_mtx_lock(&d->mtx);
+	nni_mtx_lock(&ws->mtx);
 	uaio = ws->useraio;
+	nni_mtx_unlock(&ws->mtx);
 
 	// We have two steps.  In step 1, we just sent the request,
 	// and need to retrieve the reply.  In step two we have
@@ -1651,11 +1655,35 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 		goto err;
 	}
 
-	// At this point, we are in business!
-	nni_list_remove(&d->wspend, ws);
-	ws->ready   = true;
+#ifdef NNG_TEST_LIB
+	if ((d->test_http_wait != NULL) || d->test_http_paused) {
+		d->test_http_paused = true;
+		if (d->test_http_wait != NULL) {
+			nni_aio *wait     = d->test_http_wait;
+			d->test_http_wait = NULL;
+			nni_aio_finish(wait, 0, 0);
+		}
+		while (d->test_http_paused) {
+			nni_cv_wait(&d->cv);
+		}
+	}
+#endif
+
+	// At this point, we are in business, unless the user canceled
+	// the dial while we were negotiating.  Only the caller that takes
+	// the user aio out of ws->useraio may complete it.
+	nni_mtx_lock(&ws->mtx);
+	if (ws->useraio != uaio) {
+		nni_mtx_unlock(&ws->mtx);
+		rv = NNG_ECANCELED;
+		goto err;
+	}
 	ws->useraio = NULL;
-	ws->dialer  = NULL;
+	nni_mtx_unlock(&ws->mtx);
+
+	nni_list_remove(&d->wspend, ws);
+	ws->ready  = true;
+	ws->dialer = NULL;
 	nni_aio_set_output(uaio, 0, ws);
 	nni_aio_finish(uaio, 0, 0);
 	if (nni_list_empty(&d->wspend)) {
@@ -1665,8 +1693,15 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 	return;
 err:
 	nni_list_remove(&d->wspend, ws);
-	ws->useraio = NULL;
-	ws->dialer  = NULL;
+	ws->dialer = NULL;
+	nni_mtx_lock(&ws->mtx);
+	if (ws->useraio == uaio) {
+		ws->useraio = NULL;
+	} else {
+		// The user canceled the dial, and that path completed it.
+		uaio = NULL;
+	}
+	nni_mtx_unlock(&ws->mtx);
 	if (nni_list_empty(&d->wspend)) {
 		nni_cv_wake(&d->cv);
 	}
@@ -2578,6 +2613,13 @@ ws_conn_cb(void *arg)
 	if (uaio == NULL) {
 		// This request was canceled for some reason.
 		nni_mtx_unlock(&ws->mtx);
+		nni_mtx_lock(&d->mtx);
+		nni_list_remove(&d->wspend, ws);
+		ws->dialer = NULL;
+		if (nni_list_empty(&d->wspend)) {
+			nni_cv_wake(&d->cv);
+		}
+		nni_mtx_unlock(&d->mtx);
 		ws_reap(ws);
 		return;
 	}
@@ -2625,6 +2667,7 @@ ws_conn_cb(void *arg)
 	return;
 
 err:
+	ws->useraio = NULL;
 	nni_aio_finish_error(uaio, rv);
 	nni_mtx_unlock(&ws->mtx);
 	ws_reap(ws);
@@ -2698,6 +2741,27 @@ nni_ws_test_dialer_wake(nng_stream_dialer *dialer)
 	nni_cv_wake(&d->cv);
 	nni_mtx_unlock(&d->mtx);
 }
+
+// Pause a dialer once its HTTP upgrade reply is accepted, before the user
+// aio is handed back, so a test can cancel the dial deterministically.
+void
+nni_ws_test_dialer_http_pause(nng_stream_dialer *dialer, nni_aio *waiting)
+{
+	nni_ws_dialer *d = (void *) dialer;
+	nni_mtx_lock(&d->mtx);
+	d->test_http_wait = waiting;
+	nni_mtx_unlock(&d->mtx);
+}
+
+void
+nni_ws_test_dialer_http_resume(nng_stream_dialer *dialer)
+{
+	nni_ws_dialer *d = (void *) dialer;
+	nni_mtx_lock(&d->mtx);
+	d->test_http_paused = false;
+	nni_cv_wake(&d->cv);
+	nni_mtx_unlock(&d->mtx);
+}
 #endif
 
 static void
@@ -2765,8 +2829,10 @@ ws_dialer_dial(void *arg, nni_aio *aio)
 		ws_reap(ws);
 		return;
 	}
-	ws->dialer    = d;
-	ws->useraio   = aio;
+	ws->dialer = d;
+	nni_mtx_lock(&ws->mtx);
+	ws->useraio = aio;
+	nni_mtx_unlock(&ws->mtx);
 	ws->server    = false;
 	ws->maxframe  = d->maxframe;
 	ws->isstream  = d->isstream;
