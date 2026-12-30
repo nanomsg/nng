@@ -347,8 +347,9 @@ nni_aio_reset(nni_aio *aio)
 	}
 }
 
-bool
-nni_aio_start(nni_aio *aio, nni_aio_cancel_fn cancel, void *data)
+static bool
+nni_aio_start_impl(
+    nni_aio *aio, nni_aio_cancel_fn cancel, void *data, bool allow_zero)
 {
 	nni_aio_expire_q *eq      = aio->a_expire_q;
 	bool              timeout = false;
@@ -357,7 +358,11 @@ nni_aio_start(nni_aio *aio, nni_aio_cancel_fn cancel, void *data)
 		// Convert the relative timeout to an absolute timeout.
 		switch (aio->a_timeout) {
 		case NNG_DURATION_ZERO:
-			timeout = true;
+			if (allow_zero) {
+				aio->a_expire = NNI_TIME_NEVER;
+			} else {
+				timeout = true;
+			}
 			break;
 		case NNG_DURATION_INFINITE:
 		case NNG_DURATION_DEFAULT:
@@ -430,6 +435,18 @@ nni_aio_start(nni_aio *aio, nni_aio_cancel_fn cancel, void *data)
 	}
 	nni_mtx_unlock(&eq->eq_mtx);
 	return (true);
+}
+
+bool
+nni_aio_start(nni_aio *aio, nni_aio_cancel_fn cancel, void *data)
+{
+	return (nni_aio_start_impl(aio, cancel, data, false));
+}
+
+bool
+nni_aio_start_immediate(nni_aio *aio, nni_aio_cancel_fn cancel, void *data)
+{
+	return (nni_aio_start_impl(aio, cancel, data, true));
 }
 
 // nni_aio_abort is called by a consumer which guarantees that the aio
